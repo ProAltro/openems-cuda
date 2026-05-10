@@ -50,6 +50,8 @@ public:
 
 	//! Set the interface to the engine. Each processing needs its own engine interface. This class will take ownership and cleanup the interface on deletion!
 	void SetEngineInterface(Engine_Interface_Base* eng_if);
+	//! Get the current engine interface (e.g. to update the engine pointer).
+	Engine_Interface_Base* GetEngineInterface() const { return m_Eng_Interface; }
 
 	virtual void SetName(std::string val) {m_Name=val;}
 	virtual void SetName(std::string val, int number);
@@ -64,6 +66,16 @@ public:
 	virtual void DefineStartStopCoord(double* dstart, double* dstop);
 
 	virtual void ShowSnappedCoords();
+
+	//! Get snapped start/stop mesh indices.
+	void GetStartStop(unsigned int out_start[3], unsigned int out_stop[3]) const
+	{
+		for (int n = 0; n < 3; ++n)
+		{
+			out_start[n] = start[n];
+			out_stop[n]  = stop[n];
+		}
+	}
 
 	void SetProcessInterval(unsigned int interval);
 	void SetProcessStartStopTime(double start, double stop);

@@ -211,6 +211,12 @@ else()
 endif()
 INSTALL(TARGETS openEMS_bin DESTINATION bin)
 
+# Optional CUDA-accelerated batch engine
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/openems-cuda/CMakeLists.txt)
+    message(STATUS "Enabling openems-cuda subdirectory")
+    add_subdirectory(openems-cuda)
+endif()
+
 if (UNIX)
     INSTALL( FILES openEMS.sh 
          DESTINATION bin 

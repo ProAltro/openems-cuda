@@ -26,7 +26,9 @@ class Excitation;
 class Operator_Ext_Excitation : public Operator_Extension
 {
 	friend class Engine_Ext_Excitation;
+	friend class Engine_Ext_CUDA_Exc;
 	friend class Engine_Ext_Mur_ABC;
+	friend class Engine_Ext_CUDA_Mur_ABC;
 	friend class Operator;
 public:
 	Operator_Ext_Excitation(Operator* op);
