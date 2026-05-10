@@ -124,6 +124,7 @@ struct BatchStateHost {
     BatchPortSlot*  port_batch_host_pinned = nullptr;   // pinned mirror
     bool            port_batch_valid = false;
     std::vector<class CUDAPortMonitor*> port_batch_monitors;  // for AdvanceSampleCount
+    std::vector<uint32_t> port_batch_sim_indices;  // port slot -> sim slot
 
     // ── CUDA Graph state (per-step launch sequence, split around excitation) ─
     // Graph A: everything that produces the new E-field except excitation

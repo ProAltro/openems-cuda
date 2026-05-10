@@ -619,27 +619,33 @@ apply_excitation_only(BatchStateHost& bsh,
 
 // ── Build the batched port monitor descriptor ─────────────────────────────────
 //
-// We can fuse port recording across sims only if every engine has a port
-// monitor AND every monitor uses the same record_interval (so they all fire
-// on the same timesteps).  When the criteria don't hold, the runner falls
-// back to the per-engine Record() loop.
+// We can fuse port recording across sims only if every engine uses the same
+// record_interval (so all port monitors fire on the same timesteps).  Flatten
+// every port monitor from every engine into one device slot table.
 static bool build_batch_port_monitor(BatchStateHost& bsh,
                                      const std::vector<Engine_CUDA*>& engines,
                                      uint32_t expected_interval)
 {
     bsh.port_batch_valid = false;
     bsh.port_batch_monitors.clear();
+    bsh.port_batch_sim_indices.clear();
 
     if (engines.empty()) return false;
 
-    for (auto* eng : engines) {
-        auto* pm = eng->GetPortMonitor();
-        if (!pm) return false;
+    for (uint32_t sim_idx = 0; sim_idx < engines.size(); ++sim_idx) {
+        auto* eng = engines[sim_idx];
+        const auto& monitors = eng->GetPortMonitors();
+        if (monitors.empty()) return false;
         if (eng->GetPortInterval() != expected_interval) return false;
-        bsh.port_batch_monitors.push_back(pm);
+        for (auto* pm : monitors) {
+            if (!pm) return false;
+            bsh.port_batch_monitors.push_back(pm);
+            bsh.port_batch_sim_indices.push_back(sim_idx);
+        }
     }
 
-    const uint32_t n = static_cast<uint32_t>(engines.size());
+    const uint32_t n = static_cast<uint32_t>(bsh.port_batch_monitors.size());
+    if (n == 0) return false;
     if (!bsh.port_batch_dev.sims) {
         if (cudaMalloc(&bsh.port_batch_dev.sims, n * sizeof(BatchPortSlot)) != cudaSuccess)
             return false;
@@ -653,7 +659,8 @@ static bool build_batch_port_monitor(BatchStateHost& bsh,
 
     for (uint32_t i = 0; i < n; ++i) {
         auto* pm  = bsh.port_batch_monitors[i];
-        auto* eng = engines[i];
+        uint32_t sim_idx = bsh.port_batch_sim_indices[i];
+        auto* eng = engines[sim_idx];
         BatchPortSlot& slot = bsh.port_batch_host_pinned[i];
         slot.d_volt_pos   = pm->GetVoltPos();
         slot.d_curr_edges = pm->GetCurrEdges();
@@ -666,7 +673,7 @@ static bool build_batch_port_monitor(BatchStateHost& bsh,
         slot.Nx = eng->GetNx();
         slot.Ny = eng->GetNy();
         slot.Nz = eng->GetNz();
-        slot.active = bsh.converged[i] ? 0 : 1;
+        slot.active = bsh.converged[sim_idx] ? 0 : 1;
     }
 
     bsh.port_batch_valid = true;
@@ -697,17 +704,16 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
         bsh.upload_block_map_async(stream);
     cudaStreamSynchronize(stream);
 
-    // Pre-grow port monitor buffers so Record() never enters cudaMalloc inside
-    // a captured region.  Worst-case sample count is nsteps (record_interval=1).
+    // Pre-grow port monitor buffers so recording never enters cudaMalloc inside
+    // the timestep loop.  Worst-case sample count is nsteps (record_interval=1).
     for (auto* eng : engines) {
-        if (auto* pm = eng->GetPortMonitor()) {
+        for (auto* pm : eng->GetPortMonitors())
             pm->PrepareForCapture(static_cast<size_t>(nsteps));
-        }
     }
 
     // Try to build a fused port monitor.  Only succeeds when every engine has
-    // a port_monitor with port_interval == 1.  If any criteria fail we fall
-    // back to the per-engine Record() loop in the inner body.
+    // at least one port monitor and all port intervals match.  If any criteria
+    // fail we fall back to the per-engine/per-port Record() loop.
     const uint32_t common_interval = engines.empty() ? 0u : engines[0]->GetPortInterval();
     bool batched_port = build_batch_port_monitor(bsh, engines, common_interval);
     if (batched_port) {
@@ -822,15 +828,18 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
                 // Match per-engine semantics: only converged sims should stop
                 // advancing.  Active sims advance one sample.
                 for (size_t idx = 0; idx < bsh.port_batch_monitors.size(); ++idx) {
-                    if (bsh.converged[idx]) continue;
+                    uint32_t sim_idx = bsh.port_batch_sim_indices[idx];
+                    if (bsh.converged[sim_idx]) continue;
                     bsh.port_batch_monitors[idx]->AdvanceSampleCount(1);
                 }
             } else if (!batched_port) {
                 for (size_t idx = 0; idx < engines.size(); ++idx) {
                     if (bsh.converged[idx]) continue;
                     unsigned int ts = engines[idx]->GetNumberOfTimesteps();
-                    if (engines[idx]->GetPortMonitor() && (ts % engines[idx]->GetPortInterval() == 0))
-                        engines[idx]->GetPortMonitor()->Record(ts);
+                    if (ts % engines[idx]->GetPortInterval() == 0) {
+                        for (auto* pm : engines[idx]->GetPortMonitors())
+                            pm->Record(ts);
+                    }
                 }
             }
             for (size_t idx = 0; idx < engines.size(); ++idx) {
@@ -876,13 +885,16 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
                                            &bsh.host_slots[s].active,
                                            sizeof(uint8_t),
                                            cudaMemcpyHostToDevice, stream));
-                if (batched_port) {
-                    bsh.port_batch_host_pinned[s].active = bsh.host_slots[s].active;
-                    CUDA_CHECK(cudaMemcpyAsync(&bsh.port_batch_dev.sims[s].active,
-                                               &bsh.port_batch_host_pinned[s].active,
-                                               sizeof(uint8_t),
-                                               cudaMemcpyHostToDevice, stream));
+            }
+            if (batched_port) {
+                for (uint32_t p = 0; p < bsh.port_batch_dev.num_sims; ++p) {
+                    uint32_t sim_idx = bsh.port_batch_sim_indices[p];
+                    bsh.port_batch_host_pinned[p].active = bsh.host_slots[sim_idx].active;
                 }
+                CUDA_CHECK(cudaMemcpyAsync(bsh.port_batch_dev.sims,
+                                           bsh.port_batch_host_pinned,
+                                           bsh.port_batch_dev.num_sims * sizeof(BatchPortSlot),
+                                           cudaMemcpyHostToDevice, stream));
             }
             uint32_t inactive_blocks = 0;
             for (uint32_t b = 0; b < bsh.dev.total_blocks; ++b)

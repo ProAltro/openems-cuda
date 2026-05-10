@@ -5,6 +5,7 @@
 
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
 
 MemBatchRunner::MemBatchRunner(int gpu_id)
     : m_gpu_id(gpu_id)
@@ -83,17 +84,10 @@ std::vector<openEMS_CUDA::MultiPortMemResult> MemBatchRunner::run_chunked(int ma
         }
 
         // ── Decide fused vs per-sim ────────────────────────────────────────
-        // Fused path does NOT support multi-port recording (only records
-        // the last registered monitor).  Use per-sim path when multi-port.
-        bool any_multiport = false;
-        for (size_t j = start; j < end; ++j) {
-            if (m_jobs[j].port_nrs.size() > 1) {
-                any_multiport = true;
-                break;
-            }
-        }
-
-        bool use_fused = !any_multiport && !m_nf2ff_enabled;
+        // The fused engine path supports multi-port recording and NF2FF; set
+        // OPENEMS_CUDA_FUSED=0 to force the legacy per-sim stream fallback.
+        const char* fused_env = std::getenv("OPENEMS_CUDA_FUSED");
+        bool use_fused = !(fused_env && fused_env[0] == '0');
         uint32_t max_nsteps = 0;
         std::vector<uint32_t> original_nsteps;
         original_nsteps.reserve(chunk_size);
@@ -155,10 +149,8 @@ std::vector<openEMS_CUDA::MultiPortMemResult> MemBatchRunner::run_chunked(int ma
             for (auto* eng : engines)
                 eng->SetStreamForBatch(stream);
 
-            // The fused batch runner handles per-engine NF2FF accumulation
-            // (AccumulateFields) and per-engine port monitoring via the
-            // last registered monitor.  Multi-port recording happens through
-            // the engine's multi-port vector (accessed after finalize).
+            // The fused batch runner handles batched V/H updates, all
+            // registered port monitors, and per-engine NF2FF accumulation.
             run_batch_fused_engines(bsh, engines, max_nsteps, stream);
 
             for (size_t idx = 0; idx < engines.size(); ++idx)
