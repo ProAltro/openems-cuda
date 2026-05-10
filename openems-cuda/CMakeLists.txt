@@ -19,8 +19,8 @@ set(OPENEMS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/.."
 set(OPENEMS_INSTALL "${CMAKE_BINARY_DIR}"
     CACHE PATH "Path to openEMS build/installation prefix")
 
-# CSXCAD install prefix
-set(CSXCAD_INSTALL "/usr/local"
+# CSXCAD install prefix (default to the same prefix used for openEMS)
+set(CSXCAD_INSTALL "${CMAKE_INSTALL_PREFIX}"
     CACHE PATH "Path to CSXCAD installation prefix")
 
 # ── dependencies ─────────────────────────────────────────────────────────────
