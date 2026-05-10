@@ -9,6 +9,55 @@ from __future__ import annotations
 import numpy as np
 
 
+def dft_time2freq_batch(
+    dt: float,
+    vals: np.ndarray,
+    freq: np.ndarray,
+    signal_type: str = "pulse",
+):
+    """
+    Vectorized DFT matching openEMS.utilities.DFT_time2freq.
+
+    Parameters
+    ----------
+    dt : float
+        Time step in seconds.
+    vals : array_like
+        Time-domain signals with shape ``(n_ports, n_samples)`` or ``(n_samples,)``.
+    freq : 1-D array
+        Target frequencies (Hz).
+    signal_type : str
+        'pulse' (default) or 'periodic'.
+
+    Returns
+    -------
+    np.ndarray
+        Spectrum with shape ``(n_ports, n_freqs)``.
+    """
+    vals = np.asarray(vals)
+    freq = np.asarray(freq)
+    if vals.ndim == 1:
+        vals = vals[np.newaxis, :]
+    if vals.ndim != 2:
+        raise ValueError("vals must be 1-D or 2-D")
+    if len(freq) == 0:
+        raise ValueError("freq must be non-empty")
+
+    n_samples = vals.shape[1]
+    t = np.arange(n_samples, dtype=np.float64) * dt
+    phase = np.exp(-1j * 2.0 * np.pi * freq[:, np.newaxis] * t[np.newaxis, :])
+    f_val = np.asarray(vals, dtype=np.complex128) @ phase.T
+
+    if signal_type == "pulse":
+        f_val *= dt
+    elif signal_type == "periodic":
+        f_val /= n_samples
+    else:
+        raise ValueError(f'Unknown signal type: "{signal_type}"')
+
+    return 2.0 * f_val
+
+
 def dft_time2freq(t: np.ndarray, val: np.ndarray, freq: np.ndarray, signal_type: str = "pulse"):
     """
     Discrete Fourier transform matching openEMS.utilities.DFT_time2freq.
@@ -30,19 +79,64 @@ def dft_time2freq(t: np.ndarray, val: np.ndarray, freq: np.ndarray, signal_type:
         Single-sided spectrum at the requested frequencies.
     """
     assert len(t) == len(val)
-    assert len(freq) > 0
-    f_val = np.zeros(len(freq), dtype=complex)
-    for n_f, f in enumerate(freq):
-        f_val[n_f] = np.sum(val * np.exp(-1j * 2.0 * np.pi * f * t))
+    dt = t[1] - t[0]
+    return dft_time2freq_batch(dt, np.asarray(val), freq, signal_type)[0]
 
-    if signal_type == "pulse":
-        f_val *= t[1] - t[0]
-    elif signal_type == "periodic":
-        f_val /= len(t)
-    else:
-        raise ValueError(f'Unknown signal type: "{signal_type}"')
 
-    return 2.0 * f_val
+def calc_lumped_port_batch(
+    volt_td: np.ndarray,
+    curr_td: np.ndarray,
+    dt: float,
+    R: float,
+    freqs: np.ndarray,
+    signal_type: str = "pulse",
+):
+    """
+    Calculate port parameters for one or more lumped ports at once.
+
+    ``volt_td`` and ``curr_td`` may be shaped ``(n_ports, n_samples)`` or
+    ``(n_samples,)``.  Returned arrays are shaped ``(n_ports, n_freqs)``.
+    """
+    volt_td = np.asarray(volt_td)
+    curr_td = np.asarray(curr_td)
+    freqs = np.asarray(freqs)
+
+    if volt_td.ndim == 1:
+        volt_td = volt_td[np.newaxis, :]
+    if curr_td.ndim == 1:
+        curr_td = curr_td[np.newaxis, :]
+    if volt_td.shape != curr_td.shape:
+        raise ValueError("volt_td and curr_td must have the same shape")
+
+    uf_tot = dft_time2freq_batch(dt, volt_td, freqs, signal_type)
+    if_tot = dft_time2freq_batch(dt, curr_td, freqs, signal_type)
+
+    uf_inc = 0.5 * (uf_tot + if_tot * R)
+    if_inc = 0.5 * (if_tot + uf_tot / R)
+    uf_ref = uf_tot - uf_inc
+    if_ref = if_inc - if_tot
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s11 = np.where(np.abs(uf_inc) > 1e-30, uf_ref / uf_inc, np.nan + 0j)
+        zin = np.where(np.abs(if_tot) > 1e-30, uf_tot / if_tot, np.nan + 0j)
+
+    P_inc = 0.5 * np.real(uf_inc * np.conj(if_inc))
+    P_ref = 0.5 * np.real(uf_ref * np.conj(if_ref))
+    P_acc = 0.5 * np.real(uf_tot * np.conj(if_tot))
+
+    return {
+        "s11": s11,
+        "zin": zin,
+        "uf_tot": uf_tot,
+        "if_tot": if_tot,
+        "uf_inc": uf_inc,
+        "if_inc": if_inc,
+        "uf_ref": uf_ref,
+        "if_ref": if_ref,
+        "P_inc": P_inc,
+        "P_ref": P_ref,
+        "P_acc": P_acc,
+    }
 
 
 def calc_lumped_port(
@@ -86,40 +180,5 @@ def calc_lumped_port(
         P_ref : np.ndarray (float)   — reflected power
         P_acc : np.ndarray (float)   — accepted power
     """
-    volt_td = np.asarray(volt_td)
-    curr_td = np.asarray(curr_td)
-    freqs = np.asarray(freqs)
-
-    t = np.arange(len(volt_td)) * dt
-
-    uf_tot = dft_time2freq(t, volt_td, freqs, signal_type)
-    if_tot = dft_time2freq(t, curr_td, freqs, signal_type)
-
-    # Incident / reflected decomposition (transmission-line analogy)
-    uf_inc = 0.5 * (uf_tot + if_tot * R)
-    if_inc = 0.5 * (if_tot + uf_tot / R)
-    uf_ref = uf_tot - uf_inc
-    if_ref = if_inc - if_tot
-
-    # Avoid division by zero where uf_inc or if_tot are negligible
-    with np.errstate(divide='ignore', invalid='ignore'):
-        s11 = np.where(np.abs(uf_inc) > 1e-30, uf_ref / uf_inc, np.nan + 0j)
-        zin = np.where(np.abs(if_tot) > 1e-30, uf_tot / if_tot, np.nan + 0j)
-
-    P_inc = 0.5 * np.real(uf_inc * np.conj(if_inc))
-    P_ref = 0.5 * np.real(uf_ref * np.conj(if_ref))
-    P_acc = 0.5 * np.real(uf_tot * np.conj(if_tot))
-
-    return {
-        "s11": s11,
-        "zin": zin,
-        "uf_tot": uf_tot,
-        "if_tot": if_tot,
-        "uf_inc": uf_inc,
-        "if_inc": if_inc,
-        "uf_ref": uf_ref,
-        "if_ref": if_ref,
-        "P_inc": P_inc,
-        "P_ref": P_ref,
-        "P_acc": P_acc,
-    }
+    data = calc_lumped_port_batch(volt_td, curr_td, dt, R, freqs, signal_type)
+    return {k: v[0] for k, v in data.items()}
