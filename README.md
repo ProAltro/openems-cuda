@@ -1,165 +1,126 @@
-# openEMS
+# openEMS with CUDA Batch Acceleration
 
-**openEMS** is a free, open-source FDTD (Finite-Difference Time-Domain) electromagnetic field solver.
-It is the core simulation engine of the [openEMS-Project](https://github.com/thliebig/openEMS-Project)
-and is used together with [CSXCAD](https://github.com/thliebig/CSXCAD) for geometry and material description.
+This is a fork of [openEMS](https://github.com/thliebig/openEMS) that adds a **CUDA-accelerated batch FDTD engine** (`openems-cuda/`) for running many small electromagnetic simulations on NVIDIA GPUs.
 
-- **License:** GPLv3
-- **Website:** https://openEMS.de
-- **Docs:** https://docs.openems.de
-- **Discussions:** https://github.com/thliebig/openEMS-Project/discussions
-
----
+> **Status:** Experimental. The batch engine is designed for parameter sweeps and inverse-design loops where hundreds or thousands of small FDTD simulations must run with identical grid topologies.
 
 ## Features
 
-- 3-D FDTD solver for electromagnetic wave propagation
-- Cartesian and cylindrical (including multi-grid) coordinate systems
-- SIMD-accelerated engines (SSE2, multi-threaded, optional MPI)
-- Uniaxial PML and Mur ABC absorbing boundary conditions
-- Total-field / scattered-field (TFSF) excitation
-- Lumped RLC elements
-- Dispersive materials: Drude, Lorentz, Debye (full multi-polar)
-- Near-field to far-field (NF2FF) transformation (standalone tool + library)
-- SAR calculations (1g / 10g averaging)
-- HDF5 and VTK field dump output
-- Scripting via **Octave / Matlab** and **Python** (Cython bindings)
+- **Fused batched FDTD kernels** — multiple simulations execute in a single CUDA kernel launch per Yee phase, reducing kernel-launch overhead.
+- **Ragged-grid support** — simulations in a batch can have different grid dimensions; inactive thread blocks are skipped in-kernel.
+- **Per-simulation early stopping** — each simulation converges independently based on its own energy threshold.
+- **In-memory batch runner** (`MemBatchRunner`) — run parameter sweeps entirely on the GPU and return S-parameters / Z-parameters without writing intermediate files.
+- **Field-snapshot batch runner** (`BatchRunner`) — run batches that write E/H fields to disk, with full parity to the per-simulation GPU path.
+- **NF2FF support** — near-field to far-field transformation is supported in fused batches.
+- **Numerical parity** — fused batches produce bit-identical results to the per-simulation GPU engine (verified on identical grids).
+- **Python bindings** — `pyopenems_cuda` module for scripting parameter sweeps from Python.
 
----
-
-## Repository Layout
+## Architecture
 
 ```
-openEMS/
-├── openems.h / openems.cpp   # Top-level openEMS class (orchestrator)
-├── main.cpp                  # openEMS binary entry point
-├── FDTD/                     # Operator + Engine (Yee-mesh EC coefficients, time-stepping)
-│   └── extensions/           # Physics add-ons (PML, excitation, lumped elements, …)
-├── Common/                   # Processing classes (field dumps, ports, NF2FF, SAR)
-├── tools/                    # Utility helpers (array types, constants, …)
-├── nf2ff/                    # Near-field to far-field tool (libnf2ff + nf2ff binary)
-├── matlab/                   # Octave/Matlab scripting interface
-└── python/openEMS/           # Cython bindings + pure-Python helpers (ports, automesh, …)
+openEMS/                    # upstream openEMS + patches
+├── openems-cuda/           # this extension
+│   ├── include/            # C++ headers (Engine_CUDA, BatchRunner, etc.)
+│   ├── src/                # CUDA kernels and host drivers
+│   ├── extensions/         # GPU versions of PML, excitation, Mur ABC, lumped RLC
+│   ├── python/             # pybind11 bindings + Python package
+│   └── tests/              # parity and smoke tests
 ```
 
----
+### Patches applied to upstream openEMS
 
-## Building
+The following minimal patches are required so the batch engine can inject a GPU `Engine` into the standard `FDTD_Operator` workflow:
 
-openEMS is normally built as part of the **openEMS-Project** meta-repo using the
-`update_openEMS.sh` script, which handles all dependencies automatically.
-See the [openEMS-Project README](https://github.com/thliebig/openEMS-Project) for the
-recommended full-stack build.
+- `FDTD/operator.h` — add `SetEngine()` accessor
+- `FDTD/extensions/operator_ext_excitation.h` — add `SetEngine()` accessor
+- `FDTD/extensions/operator_ext_lumpedRLC.h` — add `SetEngine()` accessor
+- `FDTD/extensions/operator_ext_mur_abc.h` — add `SetEngine()` accessor
+- `FDTD/extensions/operator_ext_upml.h` — add `SetEngine()` accessor
+- `Common/processing.h` — add helper for port-probe processing in batch mode
 
-### Stand-alone CMake build
+## Dependencies
 
-Required dependencies: CSXCAD, fparser, TinyXML, HDF5, VTK, Boost (≥ 1.46,
-components: thread, date\_time, serialization, chrono, program\_options).
+| Dependency | Minimum Version | Notes |
+|---|---|---|
+| CMake | 3.18 | 3.1 for openEMS, 3.18 for CUDA |
+| CUDA Toolkit | 11.0+ | Tested on CUDA 12.x |
+| CSXCAD | latest | from upstream openEMS dependencies |
+| HDF5 | any | C + HL components |
+| pybind11 | 2.6+ | for Python bindings |
+| Boost | 1.60+ | openEMS dependency |
+| VTK | optional | openEMS dependency |
+| MPI | optional | openEMS dependency |
+
+## Build Instructions
+
+### 1. Install upstream dependencies
+
+Follow the [openEMS build guide](https://github.com/thliebig/openEMS/wiki/Compile-from-Source) to install CSXCAD, fparser, and other dependencies.
+
+### 2. Configure and build
 
 ```bash
+cd openEMS
 mkdir build && cd build
 cmake .. \
-  -DCMAKE_INSTALL_PREFIX=~/opt/openEMS \
-  -DFPARSER_ROOT_DIR=~/opt/openEMS \
-  -DCSXCAD_ROOT_DIR=~/opt/openEMS
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/openEMS \
+  -DCSXCAD_ROOT_DIR=$HOME/opt/openEMS
 make -j$(nproc)
 make install
 ```
 
-Developer-local path overrides go in `localConfig.cmake` (gitignored) at the repo
-root — this avoids having to pass `-D` flags every time:
+If CUDA is not found or you want to skip the batch engine:
 
-```cmake
-# localConfig.cmake
-SET(CMAKE_INSTALL_PREFIX  "$ENV{HOME}/opt/openEMS")
-SET(FPARSER_ROOT_DIR      "$ENV{HOME}/opt/openEMS")
-SET(CSXCAD_ROOT_DIR       "$ENV{HOME}/opt/openEMS")
-```
-
-The build produces `libopenEMS.so` and the `openEMS` binary, both installed under
-`<prefix>/lib` and `<prefix>/bin`.
-
-### Octave post-install
-
-After `make install`, run the Octave setup once to compile the HDF5 helper:
 ```bash
-octave --no-gui --eval "setup()"
+cmake .. -DCMAKE_DISABLE_FIND_PACKAGE_CUDA=TRUE
 ```
 
-### Python bindings
+### 3. Run tests
 
-The CSXCAD Python module must be installed first (from the CSXCAD repo):
 ```bash
-python3 -m venv ~/.venv/openEMS
-source ~/.venv/openEMS/bin/activate
-
-# 1. Install CSXCAD Python module
-export CSXCAD_INSTALL_PATH=~/opt/openEMS
-cd /path/to/CSXCAD/python && pip install .
-
-# 2. Install openEMS Python module
-export OPENEMS_INSTALL_PATH=~/opt/openEMS
-cd /path/to/openEMS/python && pip install .
+cd openems-cuda/tests
+python3 test_fused_parity_uniform.py   # field-snapshot parity
+python3 test_fused_parity_mem.py       # in-memory S-parameter parity
+python3 test_earlystop_parity.py       # early-stopping parity
 ```
 
-Verify from outside the source tree:
-```bash
-python3 -c "import CSXCAD; print(CSXCAD.__version__)"
-python3 -c "import openEMS; print(openEMS.__version__)"
+All tests should report **0.000e+00** relative error against the per-simulation GPU baseline.
+
+## Usage (Python)
+
+```python
+from openems_cuda import CUDABatch
+
+# Run a parameter sweep entirely on the GPU
+batch = CUDABatch(
+    config_generator=my_generator,  # yields openEMS config dicts
+    base_path="/tmp/sweep",
+    num_processes=1,
+)
+results = batch.run_mem(
+    max_concurrent=8,   # number of sims fused per chunk
+    nprobes=1,
+)
 ```
 
----
+For more examples see `openems-cuda/python/openems_cuda/`.
 
-## Getting Started
+## GPU Compatibility
 
-After installation, follow the official tutorials to run your first simulation:
+- **Compute capability:** SM 8.9 (Ada Lovelace, e.g. RTX 4050/4060) is the default target.
+- **Adjust for your GPU:** edit `CMAKE_CUDA_ARCHITECTURES` in `openems-cuda/CMakeLists.txt` or pass `-DCMAKE_CUDA_ARCHITECTURES=75` for Turing, `-DCMAKE_CUDA_ARCHITECTURES=86` for Ampere, etc.
 
-- **Octave/Matlab tutorials:** https://docs.openems.de — also available locally in `matlab/Tutorials/`
-- **Python tutorials:** https://docs.openems.de/python/openEMS/Tutorials/ — also available locally in `python/Tutorials/`
+## Performance Tips
 
----
-
-## Testing
-
-**Octave smoke-test** (fastest sanity check):
-```bash
-cd .github/smoketests/octave
-octave MSL_NotchFilter.m
-```
-
-**Python smoke-test:**
-```bash
-cd .github/smoketests/python
-python3 MSL_NotchFilter.py
-```
-
-**Full Octave test suite:**
-```bash
-cd TESTSUITE
-octave --no-gui run_testsuite.m
-```
-
-**Python unit tests:**
-```bash
-python3 -m unittest discover -s python/Tests -p "test_*.py" -v
-```
-
----
-
-## Contributing
-
-Pull requests are welcome. Please:
-
-1. Follow the existing code style (C++11, no trailing whitespace — enforced by CI).
-2. Add or update tests in `TESTSUITE/` for non-trivial changes.
-3. Disclose AI tool usage per [AI_POLICY.md](AI_POLICY.md).
-4. Include `Signed-off-by: Your Name <email>` in commit messages (DCO).
-
----
+- `max_concurrent=8` is a good starting point for an RTX 4050 with ~20 k-cell grids.
+- Larger grids or more memory-hungry extensions may require smaller chunks.
+- Use the in-memory runner (`run_mem`) instead of the disk-writing runner (`run`) for parameter sweeps — it avoids all I/O overhead.
 
 ## License
 
-openEMS is free software licensed under the **GNU General Public License v3**.
-See [COPYING](COPYING) for the full text.
+openEMS is licensed under the GPL v3 or later. This fork inherits the same license. See the upstream repository for full details.
 
-Copyright © 2010-2026 Thorsten Liebig and contributors.
+## Contributing
+
+If you want to upstream the GPU batch engine, the minimal prerequisite is getting the `SetEngine()` accessors merged into openEMS core. After that, `openems-cuda/` can be built as a standalone extension.

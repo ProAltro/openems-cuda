@@ -38,3 +38,10 @@ CLAUDE.md
 .cursor*
 .windsurf*
 .copilot*
+
+# openems-cuda
+openems-cuda/build/
+openems-cuda/*_tmp/
+openems-cuda/__pycache__/
+openems-cuda/*.pyc
+openems-cuda/python/openems_cuda.egg-info/
