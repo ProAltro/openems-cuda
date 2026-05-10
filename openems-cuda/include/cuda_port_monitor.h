@@ -29,12 +29,32 @@ public:
 
     void Record(unsigned int numTS);
 
+    // Pre-allocate the time-series buffers to hold at least `max_samples`
+    // entries so Record() never calls cudaMalloc/cudaFree.  Required when
+    // Record() is invoked inside a stream-capture region (cudaMalloc is not
+    // capturable).  Call this once before the inner timestep loop begins.
+    void PrepareForCapture(size_t max_samples);
+
     std::pair<std::vector<float>, std::vector<float>> FetchTimeSeries();
 
     size_t GetNumSamples() const { return m_num_samples; }
 
     // Allow fused batch runner to redirect launches onto a shared stream.
     void SetStream(cudaStream_t s) { m_stream = s; }
+
+    // ── Accessors for the fused batch port monitor ────────────────────────
+    // These let an external batched kernel build a device-side slot table
+    // without owning per-engine state.
+    Engine_CUDA* GetEngine()      const { return m_eng;      }
+    const unsigned int* GetVoltPos()   const { return d_volt_pos;   }
+    const unsigned int* GetCurrEdges() const { return d_curr_edges; }
+    unsigned int  GetNVolt()      const { return m_n_volt;   }
+    unsigned int  GetNCurr()      const { return m_n_curr;   }
+    float         GetVoltWeight() const { return m_volt_weight; }
+    float         GetCurrWeight() const { return m_curr_weight; }
+    float*        GetVoltTSDev()  const { return d_volt_ts;  }
+    float*        GetCurrTSDev()  const { return d_curr_ts;  }
+    void          AdvanceSampleCount(size_t n) { m_num_samples += n; }
 
 protected:
     Engine_CUDA* m_eng;

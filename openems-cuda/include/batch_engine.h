@@ -48,6 +48,32 @@ struct BatchState {
     uint32_t      total_blocks;
 };
 
+// ── Batched port monitor ─────────────────────────────────────────────────────
+// Replaces the per-engine `for (engines) port_monitor->Record()` loop (which
+// launches ~5 kernels per engine per timestep) with a single fused launch
+// that walks every active sim's port geometry and writes one V+I sample to
+// each sim's own time-series buffer.
+
+struct BatchPortSlot {
+    const unsigned int* d_volt_pos;     // [5*n_volt] = {i,j,k,comp,sign}
+    const unsigned int* d_curr_edges;   // [5*n_curr]
+    const float* volt_field;            // sim's d_volt[0]
+    const float* curr_field;            // sim's d_curr[0]
+    float*       d_volt_ts;             // sim's V time series
+    float*       d_curr_ts;             // sim's I time series
+    uint32_t n_volt;
+    uint32_t n_curr;
+    uint32_t Nx, Ny, Nz;
+    uint8_t  active;
+    uint8_t  _pad[3];
+};
+
+struct BatchPortState {
+    BatchPortSlot* sims;        // device array, length num_sims
+    uint32_t       num_sims;
+    uint32_t       sample_idx;  // next slot in each sim's d_volt_ts/d_curr_ts
+};
+
 // ── Host-side companion that owns device memory ──────────────────────────────
 
 struct BatchStateHost {
@@ -76,6 +102,43 @@ struct BatchStateHost {
     // Capacity tracking for block_map (so we can grow without realloc every time)
     uint32_t block_map_capacity = 0;
 
+    // ── Timing accumulators (filled when OPENEMS_CUDA_TIMING=1) ──────────────
+    bool     timing_enabled        = false;
+    double   t_total_ms            = 0.0;   // wall time inside run_batch_fused_engines
+    double   t_chunks_gpu_ms       = 0.0;   // sum of GPU-side per-chunk inner loop
+    double   t_energy_reduce_ms    = 0.0;   // GPU energy-reduce + sync per chunk
+    double   t_host_overhead_ms    = 0.0;   // host work between chunks (active flag updates etc.)
+    double   t_capture_ms          = 0.0;   // time spent stream-capturing graphs
+    uint32_t n_chunks              = 0;
+    uint32_t n_steps_executed      = 0;
+    uint32_t n_graph_captures      = 0;
+    uint32_t n_graph_launches      = 0;
+    uint32_t n_fallback_steps      = 0;     // steps run without graph (capture disabled or extensions changed)
+
+    // ── Batched port monitor state ───────────────────────────────────────────
+    // Built once before the inner loop runs, then used in place of the
+    // per-engine Record() loop.  When `port_batch_valid` is false, the runner
+    // falls back to the original per-engine path (e.g. when port_interval
+    // differs across sims).
+    BatchPortState  port_batch_dev{nullptr, 0, 0};
+    BatchPortSlot*  port_batch_host_pinned = nullptr;   // pinned mirror
+    bool            port_batch_valid = false;
+    std::vector<class CUDAPortMonitor*> port_batch_monitors;  // for AdvanceSampleCount
+
+    // ── CUDA Graph state (per-step launch sequence, split around excitation) ─
+    // Graph A: everything that produces the new E-field except excitation
+    //          (PML/Mur pre-V, Yee V, PML/Mur post-V, non-exc Apply2Voltages).
+    // Graph C: everything that produces the new H-field except excitation
+    //          (PML pre-C, Yee H, PML post-C, non-exc Apply2Current).
+    // Excitation runs as plain async launches between A and C, and after C,
+    // because its kernel arg list embeds numTS literally.
+    cudaGraph_t       graph_A          = nullptr;
+    cudaGraph_t       graph_C          = nullptr;
+    cudaGraphExec_t   graph_A_exec     = nullptr;
+    cudaGraphExec_t   graph_C_exec     = nullptr;
+    bool              graph_dirty      = true;   // needs (re)capture before next use
+    bool              graph_enabled    = true;   // can be turned off via env
+
     // Constructor / destructor manage cudaMalloc / cudaFree.
     explicit BatchStateHost(uint32_t num_sims);
     ~BatchStateHost();
@@ -85,12 +148,23 @@ struct BatchStateHost {
     void upload_slots_async(cudaStream_t stream);
     void upload_block_map_async(cudaStream_t stream);
     void set_all_active();
+
+    // Drop the cached graph so the next chunk re-captures (call after any
+    // change to active flags, block_map shape, or engine extension chain).
+    void invalidate_graph();
+    void destroy_graph();
+
+    // Print one-line breakdown to stderr.  No-op if timing_enabled=false.
+    void print_timing_summary() const;
 };
 
 // ── Launcher helpers (exposed so runners can build custom loops) ─────────────
 void launch_update_voltages_batch(const BatchState& bs, cudaStream_t stream);
 void launch_update_currents_batch(const BatchState& bs, cudaStream_t stream);
 void launch_energy_reduce_batch(const BatchState& bs, float* d_out, cudaStream_t stream);
+
+// One launch: every active sim records one V + one I sample at sample_idx.
+void launch_port_record_batch(const BatchPortState& bps, cudaStream_t stream);
 bool update_active_flags_host(BatchStateHost& bsh, unsigned int current_ts);
 void build_block_map_uniform(BatchStateHost& bsh,
                              uint32_t Nx, uint32_t Ny, uint32_t Nz,

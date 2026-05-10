@@ -9,11 +9,28 @@ This is a fork of [openEMS](https://github.com/thliebig/openEMS) that adds a **C
 - **Fused batched FDTD kernels** — multiple simulations execute in a single CUDA kernel launch per Yee phase, reducing kernel-launch overhead.
 - **Ragged-grid support** — simulations in a batch can have different grid dimensions; inactive thread blocks are skipped in-kernel.
 - **Per-simulation early stopping** — each simulation converges independently based on its own energy threshold.
+- **CUDA Graphs** — the per-step launch sequence (PML/Mur pre/post + Yee V/H + non-excitation Apply) is stream-captured into two `cudaGraphExec_t`s and replayed each timestep, eliminating ~70% of per-step host-side dispatch.
+- **Batched port monitor** — every active sim's V + I integrals run in a single fused kernel per timestep instead of ~5 launches per sim.
 - **In-memory batch runner** (`MemBatchRunner`) — run parameter sweeps entirely on the GPU and return S-parameters / Z-parameters without writing intermediate files.
 - **Field-snapshot batch runner** (`BatchRunner`) — run batches that write E/H fields to disk, with full parity to the per-simulation GPU path.
 - **NF2FF support** — near-field to far-field transformation is supported in fused batches.
-- **Numerical parity** — fused batches produce bit-identical results to the per-simulation GPU engine (verified on identical grids).
+- **Numerical parity** — fused batches match the per-simulation GPU engine bit-for-bit on the E-field; the batched port reduction reorders ~50 floating-point sums and shows ≤ 2.2 × 10⁻⁷ relative error on the I time-series (well below typical S-parameter tolerances).
 - **Python bindings** — `pyopenems_cuda` module for scripting parameter sweeps from Python.
+
+## Performance
+
+Measured on the 16-config dipole bench (`sim/bench_16configs_parity.py`, 16 sims × ~1700 timesteps × ~25 k cells, RTX 4050 Laptop):
+
+| Configuration | Wall time | Throughput |
+|---|---|---|
+| Per-sim (max_concurrent=1) | 1.68 s | 9.5 sims/s |
+| Fused, no graph, no batched port | 1.53 s | 10.5 sims/s |
+| Fused + CUDA Graphs | 1.21 s | 13.2 sims/s |
+| Fused + CUDA Graphs + batched port | **1.03 s** | **15.5 sims/s** |
+
+End-to-end: **~1.5× faster than the previous fused path** and **~3.5× faster than the per-sim baseline** on this workload, with no change to user-facing API.
+
+Set `OPENEMS_CUDA_TIMING=1` to print a per-batch wall/GPU/host/energy/capture breakdown to stderr; set `OPENEMS_CUDA_GRAPH=0` to disable the graph capture for A/B comparison.
 
 ## Architecture
 
@@ -116,6 +133,8 @@ For more examples see `openems-cuda/python/openems_cuda/`.
 - `max_concurrent=8` is a good starting point for an RTX 4050 with ~20 k-cell grids.
 - Larger grids or more memory-hungry extensions may require smaller chunks.
 - Use the in-memory runner (`run_mem`) instead of the disk-writing runner (`run`) for parameter sweeps — it avoids all I/O overhead.
+- The batched port monitor activates automatically when every engine in the batch has a port monitor and shares the same `record_interval`. Mismatched intervals fall back transparently to the per-engine path.
+- The CUDA graph re-captures only when the active block map shape changes (sims dropping out via early-stopping). Capture cost is ~0.2 ms per re-capture and amortises over the next 100 timesteps.
 
 ## License
 

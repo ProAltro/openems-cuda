@@ -254,6 +254,13 @@ void CUDAPortMonitor::GrowBuffers(size_t needed)
     m_capacity = new_cap;
 }
 
+void CUDAPortMonitor::PrepareForCapture(size_t max_samples)
+{
+    // Eager exact-size allocation — avoids any cudaMalloc/cudaFree path inside
+    // the captured Record() so the monitor is safe to call during stream capture.
+    GrowBuffers(max_samples);
+}
+
 void CUDAPortMonitor::Record(unsigned int numTS)
 {
     (void)numTS;

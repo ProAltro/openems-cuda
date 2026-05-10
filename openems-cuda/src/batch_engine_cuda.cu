@@ -2,9 +2,12 @@
 #include "engine_cuda.h"
 #include "cuda_port_monitor.h"
 #include "cuda_nf2ff.h"
+#include "engine_ext_cuda_exc.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 // ── Phase-1 fused kernels (identical-size, no extensions) ────────────────────
@@ -129,6 +132,7 @@ BatchStateHost::BatchStateHost(uint32_t num_sims)
 
 BatchStateHost::~BatchStateHost()
 {
+    destroy_graph();
     if (dev.sims)          { cudaFree(dev.sims); dev.sims = nullptr; }
     if (dev.block_map)     { cudaFree(dev.block_map); dev.block_map = nullptr; }
     if (host_slots)        { cudaFreeHost(host_slots); host_slots = nullptr; }
@@ -136,6 +140,35 @@ BatchStateHost::~BatchStateHost()
     if (d_per_sim_energy)  { cudaFree(d_per_sim_energy); d_per_sim_energy = nullptr; }
     if (h_per_sim_energy_pinned) { cudaFreeHost(h_per_sim_energy_pinned); h_per_sim_energy_pinned = nullptr; }
     if (energy_evt)        { cudaEventDestroy(energy_evt); energy_evt = nullptr; }
+    if (port_batch_dev.sims)        { cudaFree(port_batch_dev.sims); port_batch_dev.sims = nullptr; }
+    if (port_batch_host_pinned)     { cudaFreeHost(port_batch_host_pinned); port_batch_host_pinned = nullptr; }
+}
+
+void BatchStateHost::invalidate_graph()
+{
+    graph_dirty = true;
+}
+
+void BatchStateHost::destroy_graph()
+{
+    if (graph_A_exec) { cudaGraphExecDestroy(graph_A_exec); graph_A_exec = nullptr; }
+    if (graph_C_exec) { cudaGraphExecDestroy(graph_C_exec); graph_C_exec = nullptr; }
+    if (graph_A)      { cudaGraphDestroy(graph_A); graph_A = nullptr; }
+    if (graph_C)      { cudaGraphDestroy(graph_C); graph_C = nullptr; }
+    graph_dirty = true;
+}
+
+void BatchStateHost::print_timing_summary() const
+{
+    if (!timing_enabled) return;
+    fprintf(stderr,
+        "[fused-batch timing] sims=%u steps=%u chunks=%u "
+        "wall=%.2fms gpu=%.2fms host=%.2fms energy=%.2fms capture=%.2fms "
+        "graph_launches=%u captures=%u fallback_steps=%u\n",
+        dev.num_sims, n_steps_executed, n_chunks,
+        t_total_ms, t_chunks_gpu_ms, t_host_overhead_ms,
+        t_energy_reduce_ms, t_capture_ms,
+        n_graph_launches, n_graph_captures, n_fallback_steps);
 }
 
 void BatchStateHost::alloc_block_map(uint32_t total_blocks)
@@ -253,6 +286,77 @@ void launch_update_currents_batch(const BatchState& bs, cudaStream_t stream)
 {
     dim3 block(8, 8, 8);
     update_currents_batch_kernel<<<bs.total_blocks, block, 0, stream>>>(bs);
+}
+
+// ── Batched port-record kernel ───────────────────────────────────────────────
+//
+// Replaces the per-engine `port_monitor->Record()` loop (which launches ~5
+// kernels per engine per timestep) with a single launch that walks every
+// active sim's port geometry and writes one V + one I sample to that sim's
+// own time-series buffer.
+//
+// Grid layout: one block per (sim, V|I) pair → 2 * num_sims blocks.
+// Each block has one warp doing a stride-loop over its sim's edges, then
+// a shuffle reduction, then a single store to dst_ts[sample_idx].
+
+__global__ void port_record_batch_kernel(BatchPortState bps)
+{
+    const uint32_t job = blockIdx.x;
+    if (job >= bps.num_sims * 2u) return;
+
+    const uint32_t sim_idx  = job >> 1;
+    const uint32_t is_curr  = job & 1u;
+    const BatchPortSlot s   = bps.sims[sim_idx];
+    if (!s.active) {
+        if (threadIdx.x == 0) {
+            float* dst = is_curr ? s.d_curr_ts : s.d_volt_ts;
+            if (dst) dst[bps.sample_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const unsigned int* edges = is_curr ? s.d_curr_edges : s.d_volt_pos;
+    const uint32_t      n     = is_curr ? s.n_curr       : s.n_volt;
+    const float*        field = is_curr ? s.curr_field   : s.volt_field;
+    float*              dst   = is_curr ? s.d_curr_ts    : s.d_volt_ts;
+
+    if (n == 0 || dst == nullptr) {
+        if (threadIdx.x == 0 && dst) dst[bps.sample_idx] = 0.0f;
+        return;
+    }
+
+    const size_t Njk  = (size_t)s.Ny * s.Nz;
+    const size_t Nijk = (size_t)s.Nx * Njk;
+
+    float local = 0.0f;
+    for (uint32_t t = threadIdx.x; t < n; t += blockDim.x) {
+        unsigned int i    = edges[5 * t + 0];
+        unsigned int j    = edges[5 * t + 1];
+        unsigned int k    = edges[5 * t + 2];
+        unsigned int comp = edges[5 * t + 3];
+        float sign = (edges[5 * t + 4] == 1u) ? 1.0f : -1.0f;
+        size_t flat = (size_t)comp * Nijk + (size_t)i * Njk + (size_t)j * s.Nz + k;
+        local += sign * field[flat];
+    }
+
+    // Warp shuffle reduction.  Block size is one warp, so no inter-warp combine.
+    unsigned int mask = 0xFFFFFFFFU;
+    for (int off = warpSize / 2; off > 0; off /= 2)
+        local += __shfl_down_sync(mask, local, off);
+
+    if (threadIdx.x == 0)
+        dst[bps.sample_idx] = local;
+}
+
+void launch_port_record_batch(const BatchPortState& bps, cudaStream_t stream)
+{
+    if (bps.num_sims == 0) return;
+    // 32 threads (one warp) per (sim, V|I).  Port geometries are tiny (~10–50
+    // edges), so a single warp is more than enough; using more threads just
+    // wastes them on early-return.
+    dim3 block(32);
+    dim3 grid(bps.num_sims * 2u);
+    port_record_batch_kernel<<<grid, block, 0, stream>>>(bps);
 }
 
 // ── Energy reduction kernel (Phase 4) ────────────────────────────────────────
@@ -427,68 +531,341 @@ bool run_batch_fused(BatchStateHost& bsh, uint32_t nsteps, cudaStream_t stream)
     return true;
 }
 
+// ── Per-step helpers split around the excitation calls ───────────────────────
+//
+// One fused timestep is a six-segment dance:
+//
+//   (A) PreV (PML/Mur pre)  +  Yee V  +  PostV (PML/Mur post)  +  non-exc Apply2Voltages
+//   (B) Excitation Apply2Voltages    [reads numTS literally]
+//   (C) PreC (PML pre)  +  Yee H  +  PostC (PML post)  +  non-exc Apply2Current
+//   (D) Excitation Apply2Current     [reads numTS literally]
+//
+// Segments (A) and (C) are numTS-independent, so we stream-capture them once
+// into two CUDA graphs and replay every step.  Segments (B) and (D) launch
+// kernels whose arg list embeds numTS, so we issue them as normal async
+// launches between graph replays.  Port monitor and NF2FF likewise stay
+// outside the graphs because they advance host-side counters that drive
+// memcpy destinations.
+//
+// Extensions are visited via the public GetExtensionCount/GetExtension API
+// (inherited from openEMS Engine).
+static inline bool
+is_excitation_ext(Engine_Extension* ext)
+{
+    return dynamic_cast<Engine_Ext_CUDA_Exc*>(ext) != nullptr;
+}
+
+// Segment (A): everything that touches the E-field except excitation.
+static inline void
+run_step_pre_excitation(BatchStateHost& bsh,
+                        const std::vector<Engine_CUDA*>& engines,
+                        cudaStream_t stream)
+{
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        if (bsh.converged[idx]) continue;
+        engines[idx]->DoPreVoltageUpdates();
+    }
+    launch_update_voltages_batch(bsh.dev, stream);
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        if (bsh.converged[idx]) continue;
+        engines[idx]->DoPostVoltageUpdates();
+        for (size_t e = 0, ne = engines[idx]->GetExtensionCount(); e < ne; ++e) {
+            auto* ext = engines[idx]->GetExtension(e);
+            if (is_excitation_ext(ext)) continue;
+            ext->Apply2Voltages();
+        }
+    }
+}
+
+// Segment (C): everything that touches the H-field except excitation.
+static inline void
+run_step_post_excitation(BatchStateHost& bsh,
+                         const std::vector<Engine_CUDA*>& engines,
+                         cudaStream_t stream)
+{
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        if (bsh.converged[idx]) continue;
+        engines[idx]->DoPreCurrentUpdates();
+    }
+    launch_update_currents_batch(bsh.dev, stream);
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        if (bsh.converged[idx]) continue;
+        engines[idx]->DoPostCurrentUpdates();
+        for (size_t e = 0, ne = engines[idx]->GetExtensionCount(); e < ne; ++e) {
+            auto* ext = engines[idx]->GetExtension(e);
+            if (is_excitation_ext(ext)) continue;
+            ext->Apply2Current();
+        }
+    }
+}
+
+// Apply only the excitation extension(s) for one timestep.  Caller is
+// responsible for ensuring numTS on each engine is set correctly first.
+static inline void
+apply_excitation_only(BatchStateHost& bsh,
+                      const std::vector<Engine_CUDA*>& engines,
+                      bool voltages_phase)
+{
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        if (bsh.converged[idx]) continue;
+        for (size_t e = 0, ne = engines[idx]->GetExtensionCount(); e < ne; ++e) {
+            auto* exc = dynamic_cast<Engine_Ext_CUDA_Exc*>(engines[idx]->GetExtension(e));
+            if (!exc) continue;
+            if (voltages_phase) exc->Apply2Voltages();
+            else                exc->Apply2Current();
+        }
+    }
+}
+
+// ── Build the batched port monitor descriptor ─────────────────────────────────
+//
+// We can fuse port recording across sims only if every engine has a port
+// monitor AND every monitor uses the same record_interval (so they all fire
+// on the same timesteps).  When the criteria don't hold, the runner falls
+// back to the per-engine Record() loop.
+static bool build_batch_port_monitor(BatchStateHost& bsh,
+                                     const std::vector<Engine_CUDA*>& engines,
+                                     uint32_t expected_interval)
+{
+    bsh.port_batch_valid = false;
+    bsh.port_batch_monitors.clear();
+
+    if (engines.empty()) return false;
+
+    for (auto* eng : engines) {
+        auto* pm = eng->GetPortMonitor();
+        if (!pm) return false;
+        if (eng->GetPortInterval() != expected_interval) return false;
+        bsh.port_batch_monitors.push_back(pm);
+    }
+
+    const uint32_t n = static_cast<uint32_t>(engines.size());
+    if (!bsh.port_batch_dev.sims) {
+        if (cudaMalloc(&bsh.port_batch_dev.sims, n * sizeof(BatchPortSlot)) != cudaSuccess)
+            return false;
+    }
+    if (!bsh.port_batch_host_pinned) {
+        if (cudaMallocHost(&bsh.port_batch_host_pinned, n * sizeof(BatchPortSlot)) != cudaSuccess)
+            return false;
+    }
+    bsh.port_batch_dev.num_sims  = n;
+    bsh.port_batch_dev.sample_idx = 0;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        auto* pm  = bsh.port_batch_monitors[i];
+        auto* eng = engines[i];
+        BatchPortSlot& slot = bsh.port_batch_host_pinned[i];
+        slot.d_volt_pos   = pm->GetVoltPos();
+        slot.d_curr_edges = pm->GetCurrEdges();
+        slot.volt_field   = eng->GetVoltDevPtr();
+        slot.curr_field   = eng->GetCurrDevPtr();
+        slot.d_volt_ts    = pm->GetVoltTSDev();
+        slot.d_curr_ts    = pm->GetCurrTSDev();
+        slot.n_volt       = pm->GetNVolt();
+        slot.n_curr       = pm->GetNCurr();
+        slot.Nx = eng->GetNx();
+        slot.Ny = eng->GetNy();
+        slot.Nz = eng->GetNz();
+        slot.active = bsh.converged[i] ? 0 : 1;
+    }
+
+    bsh.port_batch_valid = true;
+    return true;
+}
+
 // ── Extended driver with per-sim extensions and port recording ─────────────────
 
 bool run_batch_fused_engines(BatchStateHost& bsh,
                              const std::vector<Engine_CUDA*>& engines,
                              uint32_t nsteps, cudaStream_t stream)
 {
+    using clk = std::chrono::steady_clock;
+    auto t_run_start = clk::now();
+
+    // Read environment toggles once.  OPENEMS_CUDA_TIMING=1 enables the
+    // per-chunk wall + GPU timers.  OPENEMS_CUDA_GRAPH=0 disables CUDA Graph
+    // capture (handy for A/B benchmarks).
+    {
+        const char* env_t = std::getenv("OPENEMS_CUDA_TIMING");
+        const char* env_g = std::getenv("OPENEMS_CUDA_GRAPH");
+        bsh.timing_enabled = env_t && env_t[0] && env_t[0] != '0';
+        if (env_g && env_g[0] == '0') bsh.graph_enabled = false;
+    }
+
     bsh.upload_slots_async(stream);
     if (bsh.host_block_map)
         bsh.upload_block_map_async(stream);
     cudaStreamSynchronize(stream);
 
-    uint32_t check_interval = 100;
+    // Pre-grow port monitor buffers so Record() never enters cudaMalloc inside
+    // a captured region.  Worst-case sample count is nsteps (record_interval=1).
+    for (auto* eng : engines) {
+        if (auto* pm = eng->GetPortMonitor()) {
+            pm->PrepareForCapture(static_cast<size_t>(nsteps));
+        }
+    }
+
+    // Try to build a fused port monitor.  Only succeeds when every engine has
+    // a port_monitor with port_interval == 1.  If any criteria fail we fall
+    // back to the per-engine Record() loop in the inner body.
+    const uint32_t common_interval = engines.empty() ? 0u : engines[0]->GetPortInterval();
+    bool batched_port = build_batch_port_monitor(bsh, engines, common_interval);
+    if (batched_port) {
+        cudaMemcpyAsync(bsh.port_batch_dev.sims,
+                        bsh.port_batch_host_pinned,
+                        bsh.port_batch_dev.num_sims * sizeof(BatchPortSlot),
+                        cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+    }
+
+    // Per-chunk GPU timer (cudaEvent based).  Only created when timing on.
+    cudaEvent_t evt_chunk_start = nullptr, evt_chunk_end = nullptr;
+    cudaEvent_t evt_energy_start = nullptr, evt_energy_end = nullptr;
+    if (bsh.timing_enabled) {
+        cudaEventCreate(&evt_chunk_start);
+        cudaEventCreate(&evt_chunk_end);
+        cudaEventCreate(&evt_energy_start);
+        cudaEventCreate(&evt_energy_end);
+    }
+
+    const uint32_t check_interval = 100;
     for (uint32_t s0 = 0; s0 < nsteps; s0 += check_interval)
     {
-        uint32_t this_chunk = std::min(check_interval, nsteps - s0);
+        const uint32_t this_chunk = std::min(check_interval, nsteps - s0);
+
+        // ── Inner loop: graph-replay path, with manual exc/port outside ──────
+        if (bsh.timing_enabled) cudaEventRecord(evt_chunk_start, stream);
+
+        // (Re)capture both halves of the per-step graph if dirty.
+        bool can_use_graph = bsh.graph_enabled;
+        if (can_use_graph && bsh.graph_dirty) {
+            auto t_cap0 = clk::now();
+            bsh.destroy_graph();
+
+            auto capture = [&](cudaGraph_t& g, cudaGraphExec_t& exec,
+                               auto&& body) -> cudaError_t {
+                cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+                if (err != cudaSuccess) return err;
+                body();
+                err = cudaStreamEndCapture(stream, &g);
+                if (err != cudaSuccess) return err;
+                return cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+            };
+
+            cudaError_t err =
+                capture(bsh.graph_A, bsh.graph_A_exec,
+                        [&]{ run_step_pre_excitation(bsh, engines, stream); });
+            if (err == cudaSuccess) {
+                err = capture(bsh.graph_C, bsh.graph_C_exec,
+                              [&]{ run_step_post_excitation(bsh, engines, stream); });
+            }
+
+            if (err != cudaSuccess) {
+                fprintf(stderr, "[fused-batch] graph capture failed (%s); "
+                                "falling back to plain launches for this chunk\n",
+                                cudaGetErrorString(err));
+                bsh.destroy_graph();
+                can_use_graph = false;
+            } else {
+                bsh.graph_dirty = false;
+                bsh.n_graph_captures += 2;
+            }
+
+            if (bsh.timing_enabled) {
+                auto t_cap1 = clk::now();
+                bsh.t_capture_ms +=
+                    std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+            }
+        }
+
         for (uint32_t i = 0; i < this_chunk; ++i)
         {
-            for (size_t idx = 0; idx < engines.size(); ++idx)
-            {
-                if (bsh.converged[idx]) continue;
-                engines[idx]->DoPreVoltageUpdates();
+            // Segment A: PreV + Yee V + PostV + non-exc Apply2Voltages
+            if (can_use_graph && bsh.graph_A_exec) {
+                cudaGraphLaunch(bsh.graph_A_exec, stream);
+                ++bsh.n_graph_launches;
+            } else {
+                run_step_pre_excitation(bsh, engines, stream);
+                ++bsh.n_fallback_steps;
             }
-            launch_update_voltages_batch(bsh.dev, stream);
-            for (size_t idx = 0; idx < engines.size(); ++idx)
-            {
-                if (bsh.converged[idx]) continue;
-                engines[idx]->DoPostVoltageUpdates();
-                engines[idx]->Apply2Voltages();
+
+            // Segment B: excitation Apply2Voltages (numTS embedded → manual).
+            // Excitation reads numTS BEFORE we bump it — this matches the
+            // original control flow where Engine_CUDA::Apply2Voltages() is
+            // invoked before SetNumberOfTimesteps(numTS+1).
+            apply_excitation_only(bsh, engines, /*voltages_phase=*/true);
+
+            // Segment C: PreC + Yee H + PostC + non-exc Apply2Current.
+            if (can_use_graph && bsh.graph_C_exec) {
+                cudaGraphLaunch(bsh.graph_C_exec, stream);
+                ++bsh.n_graph_launches;
+            } else {
+                run_step_post_excitation(bsh, engines, stream);
             }
-            for (size_t idx = 0; idx < engines.size(); ++idx)
-            {
-                if (bsh.converged[idx]) continue;
-                engines[idx]->DoPreCurrentUpdates();
-            }
-            launch_update_currents_batch(bsh.dev, stream);
-            for (size_t idx = 0; idx < engines.size(); ++idx)
-            {
-                if (bsh.converged[idx]) continue;
-                engines[idx]->DoPostCurrentUpdates();
-                engines[idx]->Apply2Current();
-            }
-            for (size_t idx = 0; idx < engines.size(); ++idx)
-            {
+
+            // Segment D: excitation Apply2Current (also reads pre-bump numTS).
+            apply_excitation_only(bsh, engines, /*voltages_phase=*/false);
+
+            // Now bump numTS so port_monitor records under the new step number.
+            for (size_t idx = 0; idx < engines.size(); ++idx) {
                 if (bsh.converged[idx]) continue;
                 unsigned int ts = engines[idx]->GetNumberOfTimesteps() + 1;
                 engines[idx]->SetNumberOfTimesteps(ts);
-                if (engines[idx]->GetPortMonitor() && (ts % engines[idx]->GetPortInterval() == 0))
-                    engines[idx]->GetPortMonitor()->Record(ts);
+            }
+
+            // Port monitor: one batched kernel for all sims when possible,
+            // otherwise the per-engine fallback.  NF2FF still loops per engine
+            // (its workload is per-sim and runs at coarser intervals).
+            if (batched_port && (engines[0]->GetNumberOfTimesteps() % common_interval == 0)) {
+                launch_port_record_batch(bsh.port_batch_dev, stream);
+                ++bsh.port_batch_dev.sample_idx;
+                // Match per-engine semantics: only converged sims should stop
+                // advancing.  Active sims advance one sample.
+                for (size_t idx = 0; idx < bsh.port_batch_monitors.size(); ++idx) {
+                    if (bsh.converged[idx]) continue;
+                    bsh.port_batch_monitors[idx]->AdvanceSampleCount(1);
+                }
+            } else if (!batched_port) {
+                for (size_t idx = 0; idx < engines.size(); ++idx) {
+                    if (bsh.converged[idx]) continue;
+                    unsigned int ts = engines[idx]->GetNumberOfTimesteps();
+                    if (engines[idx]->GetPortMonitor() && (ts % engines[idx]->GetPortInterval() == 0))
+                        engines[idx]->GetPortMonitor()->Record(ts);
+                }
+            }
+            for (size_t idx = 0; idx < engines.size(); ++idx) {
+                if (bsh.converged[idx]) continue;
+                unsigned int ts = engines[idx]->GetNumberOfTimesteps();
                 if (engines[idx]->GetNF2FF() && (ts % engines[idx]->GetNF2FFInterval() == 0))
                     engines[idx]->GetNF2FF()->AccumulateFields(ts);
             }
         }
 
-        // Batch-wide energy reduction (Phase 4)
+        if (bsh.timing_enabled) {
+            cudaEventRecord(evt_chunk_end, stream);
+            cudaEventSynchronize(evt_chunk_end);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, evt_chunk_start, evt_chunk_end);
+            bsh.t_chunks_gpu_ms += ms;
+        }
+
+        // ── Energy reduction + early-stop check ─────────────────────────────
+        if (bsh.timing_enabled) cudaEventRecord(evt_energy_start, stream);
         launch_energy_reduce_batch(bsh.dev, bsh.d_per_sim_energy, stream);
         CUDA_CHECK(cudaMemcpyAsync(bsh.h_per_sim_energy_pinned,
                                    bsh.d_per_sim_energy,
                                    bsh.dev.num_sims * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream));
+        if (bsh.timing_enabled) cudaEventRecord(evt_energy_end, stream);
         CUDA_CHECK(cudaEventRecord(bsh.energy_evt, stream));
         CUDA_CHECK(cudaEventSynchronize(bsh.energy_evt));
+        if (bsh.timing_enabled) {
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, evt_energy_start, evt_energy_end);
+            bsh.t_energy_reduce_ms += ms;
+        }
 
+        auto t_host0 = clk::now();
         bool any_change = update_active_flags_host(bsh, s0 + this_chunk);
         if (any_change)
         {
@@ -499,6 +876,13 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
                                            &bsh.host_slots[s].active,
                                            sizeof(uint8_t),
                                            cudaMemcpyHostToDevice, stream));
+                if (batched_port) {
+                    bsh.port_batch_host_pinned[s].active = bsh.host_slots[s].active;
+                    CUDA_CHECK(cudaMemcpyAsync(&bsh.port_batch_dev.sims[s].active,
+                                               &bsh.port_batch_host_pinned[s].active,
+                                               sizeof(uint8_t),
+                                               cudaMemcpyHostToDevice, stream));
+                }
             }
             uint32_t inactive_blocks = 0;
             for (uint32_t b = 0; b < bsh.dev.total_blocks; ++b)
@@ -512,12 +896,37 @@ bool run_batch_fused_engines(BatchStateHost& bsh,
             {
                 build_block_map_ragged(bsh, stream);
             }
+            // Active-flag changes don't invalidate the captured graph (the
+            // kernels read bsh.dev.sims[idx].active at run time, and the
+            // device pointer table did not move).  However, a block_map
+            // rebuild does change `total_blocks`, which affects the V/H
+            // launches' grid dim — invalidate to force re-capture.
+            bsh.invalidate_graph();
         }
+        auto t_host1 = clk::now();
+        if (bsh.timing_enabled) {
+            bsh.t_host_overhead_ms +=
+                std::chrono::duration<double, std::milli>(t_host1 - t_host0).count();
+        }
+        ++bsh.n_chunks;
+        bsh.n_steps_executed += this_chunk;
 
         if (bsh.all_converged)
             break;
     }
 
     cudaStreamSynchronize(stream);
+
+    if (bsh.timing_enabled) {
+        cudaEventDestroy(evt_chunk_start);
+        cudaEventDestroy(evt_chunk_end);
+        cudaEventDestroy(evt_energy_start);
+        cudaEventDestroy(evt_energy_end);
+        auto t_run_end = clk::now();
+        bsh.t_total_ms +=
+            std::chrono::duration<double, std::milli>(t_run_end - t_run_start).count();
+        bsh.print_timing_summary();
+    }
+
     return true;
 }
