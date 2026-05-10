@@ -19,9 +19,9 @@ __global__ void update_voltages_batch_kernel(BatchState bs)
     BatchSimSlot s = bs.sims[t.sim_idx];
     if (!s.active) return;
 
-    const uint32_t i = t.tile_x * 8 + threadIdx.x;
-    const uint32_t j = t.tile_y * 8 + threadIdx.y;
-    const uint32_t k = t.tile_z * 8 + threadIdx.z;
+    const uint32_t k = t.tile_x * 32 + threadIdx.x;
+    const uint32_t j = t.tile_y * 4 + threadIdx.y;
+    const uint32_t i = t.tile_z * 2 + threadIdx.z;
     if (i >= s.Nx || j >= s.Ny || k >= s.Nz) return;
 
     const size_t Njk  = (size_t)s.Ny * s.Nz;
@@ -70,9 +70,9 @@ __global__ void update_currents_batch_kernel(BatchState bs)
     BatchSimSlot s = bs.sims[t.sim_idx];
     if (!s.active) return;
 
-    const uint32_t i = t.tile_x * 8 + threadIdx.x;
-    const uint32_t j = t.tile_y * 8 + threadIdx.y;
-    const uint32_t k = t.tile_z * 8 + threadIdx.z;
+    const uint32_t k = t.tile_x * 32 + threadIdx.x;
+    const uint32_t j = t.tile_y * 4 + threadIdx.y;
+    const uint32_t i = t.tile_z * 2 + threadIdx.z;
     // current update: [0, Nx-1) x [0, Ny-1) x [0, Nz-1)
     if (i >= s.Nx - 1 || j >= s.Ny - 1 || k >= s.Nz - 1) return;
 
@@ -218,9 +218,9 @@ void build_block_map_uniform(BatchStateHost& bsh,
                              cudaStream_t stream)
 {
     uint32_t num_sims = bsh.dev.num_sims;
-    uint32_t bx = (Nx + 7) / 8;
-    uint32_t by = (Ny + 7) / 8;
-    uint32_t bz = (Nz + 7) / 8;
+    uint32_t bx = (Nz + 31) / 32;
+    uint32_t by = (Ny + 3) / 4;
+    uint32_t bz = (Nx + 1) / 2;
     uint32_t blocks_per_sim = bx * by * bz;
     uint32_t total = blocks_per_sim * num_sims;
 
@@ -246,9 +246,9 @@ void build_block_map_ragged(BatchStateHost& bsh, cudaStream_t stream)
     for (uint32_t s = 0; s < num_sims; ++s)
     {
         if (!bsh.host_slots[s].active) continue;
-        uint32_t bx = (bsh.host_slots[s].Nx + 7) / 8;
-        uint32_t by = (bsh.host_slots[s].Ny + 7) / 8;
-        uint32_t bz = (bsh.host_slots[s].Nz + 7) / 8;
+        uint32_t bx = (bsh.host_slots[s].Nz + 31) / 32;
+        uint32_t by = (bsh.host_slots[s].Ny + 3) / 4;
+        uint32_t bz = (bsh.host_slots[s].Nx + 1) / 2;
         total += bx * by * bz;
     }
 
@@ -261,9 +261,9 @@ void build_block_map_ragged(BatchStateHost& bsh, cudaStream_t stream)
         uint32_t Nx = bsh.host_slots[s].Nx;
         uint32_t Ny = bsh.host_slots[s].Ny;
         uint32_t Nz = bsh.host_slots[s].Nz;
-        uint32_t bx = (Nx + 7) / 8;
-        uint32_t by = (Ny + 7) / 8;
-        uint32_t bz = (Nz + 7) / 8;
+        uint32_t bx = (Nz + 31) / 32;
+        uint32_t by = (Ny + 3) / 4;
+        uint32_t bz = (Nx + 1) / 2;
         for (uint32_t tz = 0; tz < bz; ++tz)
             for (uint32_t ty = 0; ty < by; ++ty)
                 for (uint32_t tx = 0; tx < bx; ++tx)
@@ -278,13 +278,13 @@ void build_block_map_ragged(BatchStateHost& bsh, cudaStream_t stream)
 
 void launch_update_voltages_batch(const BatchState& bs, cudaStream_t stream)
 {
-    dim3 block(8, 8, 8);
+    dim3 block(32, 4, 2);
     update_voltages_batch_kernel<<<bs.total_blocks, block, 0, stream>>>(bs);
 }
 
 void launch_update_currents_batch(const BatchState& bs, cudaStream_t stream)
 {
-    dim3 block(8, 8, 8);
+    dim3 block(32, 4, 2);
     update_currents_batch_kernel<<<bs.total_blocks, block, 0, stream>>>(bs);
 }
 

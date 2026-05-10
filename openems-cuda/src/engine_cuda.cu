@@ -1,4 +1,6 @@
 #include "engine_cuda.h"
+#include <cstdlib>
+#include <iostream>
 #include "FDTD/operator.h"
 #include "FDTD/extensions/operator_extension.h"
 #include "FDTD/extensions/engine_extension.h"
@@ -43,9 +45,9 @@ __global__ void update_voltages_kernel(
     const float* __restrict__ vi,
     uint32_t Nx, uint32_t Ny, uint32_t Nz)
 {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t j = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t k = blockIdx.z * blockDim.z + threadIdx.z;
+    const uint32_t i = blockIdx.z * blockDim.z + threadIdx.z;
     if (i >= Nx || j >= Ny || k >= Nz) return;
 
     const size_t Njk  = (size_t)Ny * Nz;
@@ -97,9 +99,9 @@ __global__ void update_currents_kernel(
     const float* __restrict__ iv,
     uint32_t Nx, uint32_t Ny, uint32_t Nz)
 {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t j = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t k = blockIdx.z * blockDim.z + threadIdx.z;
+    const uint32_t i = blockIdx.z * blockDim.z + threadIdx.z;
     // current update: [0, Nx-1) x [0, Ny-1) x [0, Nz-1)
     if (i >= Nx - 1 || j >= Ny - 1 || k >= Nz - 1) return;
 
@@ -258,8 +260,32 @@ void Engine_CUDA::InitExtensions()
 
 void Engine_CUDA::SetPortMonitor(CUDAPortMonitor* mon, unsigned int record_interval)
 {
-    m_port_monitor = mon;
+    delete m_fused_port_mon; m_fused_port_mon = nullptr;
+    m_port_monitors.clear();
+    if (mon)
+        m_port_monitors.push_back(mon);
     m_port_interval = std::max(1u, record_interval);
+}
+
+void Engine_CUDA::AddPortMonitor(CUDAPortMonitor* mon, unsigned int record_interval)
+{
+    delete m_fused_port_mon; m_fused_port_mon = nullptr;
+    if (mon)
+        m_port_monitors.push_back(mon);
+    m_port_interval = std::max(1u, record_interval);
+}
+
+void Engine_CUDA::ClearPortMonitors()
+{
+    delete m_fused_port_mon; m_fused_port_mon = nullptr;
+    m_port_monitors.clear();
+}
+
+void Engine_CUDA::BuildFusedPortMonitor(size_t expected_steps)
+{
+    delete m_fused_port_mon; m_fused_port_mon = nullptr;
+    if (expected_steps == 0 || m_port_monitors.empty()) return;
+    m_fused_port_mon = new FusedMultiPortMonitor(this, m_port_monitors, expected_steps);
 }
 
 void Engine_CUDA::SetNF2FF(CUDANF2FF* nf2ff, unsigned int interval)
@@ -294,7 +320,8 @@ void Engine_CUDA::SetStreamForBatch(cudaStream_t stream)
         else if (auto* rlc = dynamic_cast<Engine_Ext_CUDA_LumpedRLC*>(ext))
             rlc->SetStream(stream);
     }
-    if (m_port_monitor) m_port_monitor->SetStream(stream);
+    for (auto* pm : m_port_monitors) pm->SetStream(stream);
+    if (m_fused_port_mon) m_fused_port_mon->SetStream(stream);
     if (m_nf2ff)        m_nf2ff->SetStream(stream);
     if (m_energy_monitor) m_energy_monitor->SetStream(stream);
 }
@@ -315,7 +342,8 @@ void Engine_CUDA::RestoreStream()
         else if (auto* rlc = dynamic_cast<Engine_Ext_CUDA_LumpedRLC*>(ext))
             rlc->SetStream(m_stream);
     }
-    if (m_port_monitor) m_port_monitor->SetStream(m_stream);
+    for (auto* pm : m_port_monitors) pm->SetStream(m_stream);
+    if (m_fused_port_mon) m_fused_port_mon->SetStream(m_stream);
     if (m_nf2ff)        m_nf2ff->SetStream(m_stream);
     if (m_energy_monitor) m_energy_monitor->SetStream(m_stream);
 }
@@ -323,6 +351,9 @@ void Engine_CUDA::RestoreStream()
 void Engine_CUDA::Reset()
 {
     if (m_gpu_id >= 0) cudaSetDevice(m_gpu_id);
+
+    delete m_fused_port_mon;
+    m_fused_port_mon = nullptr;
 
     d_volt.free();
     d_curr.free();
@@ -344,8 +375,13 @@ void Engine_CUDA::UpdateVoltages(unsigned int /*startX*/, unsigned int /*numX*/)
 {
     // Launch over the full grid; the kernel handles boundary guards internally.
     const uint32_t Nx = numLines[0], Ny = numLines[1], Nz = numLines[2];
-    dim3 block(8, 8, 8);
-    dim3 grid((Nx + 7) / 8, (Ny + 7) / 8, (Nz + 7) / 8);
+    // N-I-J-K layout has K contiguous, so map threadIdx.x to k for coalesced
+    // warp loads/stores.  The previous x->i mapping forced warp lanes to stride
+    // by Ny*Nz floats through memory.
+    dim3 block(32, 4, 2);
+    dim3 grid((Nz + block.x - 1) / block.x,
+              (Ny + block.y - 1) / block.y,
+              (Nx + block.z - 1) / block.z);
 
     update_voltages_kernel<<<grid, block, 0, m_stream>>>(
         d_volt.data(), d_curr.data(),
@@ -356,8 +392,10 @@ void Engine_CUDA::UpdateVoltages(unsigned int /*startX*/, unsigned int /*numX*/)
 void Engine_CUDA::UpdateCurrents(unsigned int /*startX*/, unsigned int /*numX*/)
 {
     const uint32_t Nx = numLines[0], Ny = numLines[1], Nz = numLines[2];
-    dim3 block(8, 8, 8);
-    dim3 grid((Nx + 7) / 8, (Ny + 7) / 8, (Nz + 7) / 8);
+    dim3 block(32, 4, 2);
+    dim3 grid((Nz + block.x - 1) / block.x,
+              (Ny + block.y - 1) / block.y,
+              (Nx + block.z - 1) / block.z);
 
     update_currents_kernel<<<grid, block, 0, m_stream>>>(
         d_curr.data(), d_volt.data(),
@@ -390,9 +428,15 @@ bool Engine_CUDA::IterateTS(unsigned int iterTS)
 
         ++numTS;
 
-        // In-memory monitoring (no file I/O)
-        if (m_port_monitor && (numTS % m_port_interval == 0))
-            m_port_monitor->Record(numTS);
+        // In-memory monitoring (no file I/O) — fused path if available.
+        if (numTS % m_port_interval == 0) {
+            if (m_fused_port_mon) {
+                m_fused_port_mon->Record(numTS);
+            } else {
+                for (auto* pm : m_port_monitors)
+                    pm->Record(numTS);
+            }
+        }
 
         if (m_nf2ff && (numTS % m_nf2ff_interval == 0))
             m_nf2ff->AccumulateFields(numTS);
@@ -406,37 +450,98 @@ bool Engine_CUDA::IterateTS(unsigned int iterTS)
 bool Engine_CUDA::IterateTS_Async(unsigned int iterTS)
 {
     cudaSetDevice(m_gpu_id);
+
+    // Optional per-stage timing. Set ENGINE_CUDA_PROFILE=1 to enable.
+    // Records cudaEvents around each kernel category and accumulates the
+    // elapsed time. Adds a few µs of latency per timestep for the events
+    // themselves — fine for diagnostic runs.
+    const bool prof = std::getenv("ENGINE_CUDA_PROFILE") != nullptr;
+    cudaEvent_t e0=nullptr, e1=nullptr, e2=nullptr, e3=nullptr,
+                e4=nullptr, e5=nullptr, e6=nullptr;
+    float t_v_update=0, t_v_ext=0, t_c_update=0, t_c_ext=0,
+          t_port=0, t_nf=0, t_em=0;
+    if (prof)
+    {
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+        cudaEventCreate(&e3); cudaEventCreate(&e4); cudaEventCreate(&e5);
+        cudaEventCreate(&e6);
+    }
+    auto add = [&](float& acc, cudaEvent_t a, cudaEvent_t b) {
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        acc += ms;
+    };
+
     for (unsigned int iter = 0; iter < iterTS; ++iter)
     {
+        if (prof) cudaEventRecord(e0, m_stream);
         DoPreVoltageUpdates();
         UpdateVoltages(0, numLines[0]);
         DoPostVoltageUpdates();
-        // NO sync — GPU-native extensions execute in-order on m_stream
+        if (prof) cudaEventRecord(e1, m_stream);
         Apply2Voltages();
+        if (prof) cudaEventRecord(e2, m_stream);
 
         DoPreCurrentUpdates();
         UpdateCurrents(0, numLines[0] - 1);
         DoPostCurrentUpdates();
-        // NO sync
+        if (prof) cudaEventRecord(e3, m_stream);
         Apply2Current();
+        if (prof) cudaEventRecord(e4, m_stream);
 
         ++numTS;
 
-        if (m_port_monitor && (numTS % m_port_interval == 0))
-            m_port_monitor->Record(numTS);
+        if (numTS % m_port_interval == 0) {
+            if (m_fused_port_mon) {
+                m_fused_port_mon->Record(numTS);
+            } else {
+                for (auto* pm : m_port_monitors)
+                    pm->Record(numTS);
+            }
+        }
+        if (prof) cudaEventRecord(e5, m_stream);
 
         if (m_nf2ff && (numTS % m_nf2ff_interval == 0))
             m_nf2ff->AccumulateFields(numTS);
+        if (prof) cudaEventRecord(e6, m_stream);
 
         if (m_ts_callback && (numTS % m_ts_callback_interval == 0))
             m_ts_callback(numTS);
 
-        // Early stopping: energy monitor checks convergence periodically.
-        // The monitor launches a reduction kernel on m_stream and syncs
-        // internally; this breaks async pipelining for that step only.
+        bool converged = false;
         if (m_energy_monitor && m_energy_monitor->CheckConvergence(numTS))
-            return true;  // converged early
+            converged = true;
+
+        if (prof) {
+            // CheckConvergence already syncs the stream internally, so
+            // the events are guaranteed valid by here. Synchronize the
+            // last event explicitly for the no-energy-monitor case.
+            if (!m_energy_monitor) cudaEventSynchronize(e6);
+            add(t_v_update, e0, e1);
+            add(t_v_ext,    e1, e2);
+            add(t_c_update, e2, e3);
+            add(t_c_ext,    e3, e4);
+            add(t_port,     e4, e5);
+            add(t_nf,       e5, e6);
+        }
+
+        if (converged) break;
     }
+
+    if (prof)
+    {
+        std::cout << "[Engine_CUDA] " << numTS << " timesteps:"
+                  << "  V_update="    << t_v_update << " ms"
+                  << "  V_ext="       << t_v_ext    << " ms"
+                  << "  C_update="    << t_c_update << " ms"
+                  << "  C_ext="       << t_c_ext    << " ms"
+                  << "  port="        << t_port     << " ms"
+                  << "  nf2ff_acc="   << t_nf       << " ms\n";
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+        cudaEventDestroy(e3); cudaEventDestroy(e4); cudaEventDestroy(e5);
+        cudaEventDestroy(e6);
+    }
+
     return true;
 }
 
@@ -459,6 +564,9 @@ void Engine_CUDA::DownloadFields()
 FDTD_FLOAT Engine_CUDA::GetVolt(unsigned int n, unsigned int x,
                                  unsigned int y, unsigned int z) const
 {
+    if (m_field_cache && volt_ptr) {
+        return (*volt_ptr)(n, x, y, z);
+    }
     FDTD_FLOAT v;
     size_t flat = d_volt.idx(n, x, y, z);
     cudaMemcpy(&v, d_volt.data() + flat, sizeof(FDTD_FLOAT),
@@ -477,6 +585,9 @@ void Engine_CUDA::SetVolt(unsigned int n, unsigned int x,
 FDTD_FLOAT Engine_CUDA::GetCurr(unsigned int n, unsigned int x,
                                  unsigned int y, unsigned int z) const
 {
+    if (m_field_cache && curr_ptr) {
+        return (*curr_ptr)(n, x, y, z);
+    }
     FDTD_FLOAT v;
     size_t flat = d_curr.idx(n, x, y, z);
     cudaMemcpy(&v, d_curr.data() + flat, sizeof(FDTD_FLOAT),

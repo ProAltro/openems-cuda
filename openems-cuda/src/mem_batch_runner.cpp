@@ -18,13 +18,14 @@ MemBatchRunner::~MemBatchRunner()
         if (job.done) cudaEventDestroy(job.done);
 }
 
-void MemBatchRunner::add(openEMS_CUDA* sim, unsigned int port_nr,
-                         unsigned int record_interval,
-                         const std::string& label)
+void MemBatchRunner::add(openEMS_CUDA* sim,
+                          const std::vector<unsigned int>& port_nrs,
+                          unsigned int record_interval,
+                          const std::string& label)
 {
     Job job;
     job.sim             = sim;
-    job.port_nr         = port_nr;
+    job.port_nrs        = port_nrs;
     job.record_interval = record_interval;
     job.label           = label.empty() ? ("sim_" + std::to_string(m_jobs.size())) : label;
 
@@ -34,9 +35,19 @@ void MemBatchRunner::add(openEMS_CUDA* sim, unsigned int port_nr,
     m_jobs.push_back(job);
 }
 
-std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_concurrent)
+void MemBatchRunner::set_nf2ff_all(const std::vector<float>& freq,
+                                    const std::vector<float>& theta_deg,
+                                    const std::vector<float>& phi_deg)
 {
-    std::vector<openEMS_CUDA::MemSimResult> all_results;
+    m_nf2ff_enabled = true;
+    m_nf2ff_freq    = freq;
+    m_nf2ff_theta   = theta_deg;
+    m_nf2ff_phi     = phi_deg;
+}
+
+std::vector<openEMS_CUDA::MultiPortMemResult> MemBatchRunner::run_chunked(int max_concurrent)
+{
+    std::vector<openEMS_CUDA::MultiPortMemResult> all_results;
     all_results.reserve(m_jobs.size());
 
     size_t total = m_jobs.size();
@@ -45,26 +56,44 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
         size_t end = std::min(start + (size_t)max_concurrent, total);
         size_t chunk_size = end - start;
 
-        // Track which jobs in this chunk failed prepare
         std::vector<bool> failed(chunk_size, false);
 
         // ── Phase 1: Prepare (CPU-only, sequential) ────────────────────────
         for (size_t k = start; k < end; ++k)
         {
             auto& job = m_jobs[k];
-            if (!job.sim->prepare_mem_auto(job.port_nr, job.record_interval))
+            if (!job.sim->prepare_mem_multiport(job.port_nrs, job.record_interval))
             {
-                std::cerr << "[MemBatchRunner] prepare_mem_auto failed for "
+                std::cerr << "[MemBatchRunner] prepare_mem_multiport failed for "
                           << job.label << "\n";
                 failed[k - start] = true;
-                openEMS_CUDA::MemSimResult empty;
+                openEMS_CUDA::MultiPortMemResult empty;
                 empty.label = job.label;
                 all_results.push_back(std::move(empty));
+                continue;
+            }
+
+            // Set up NF2FF if enabled
+            if (m_nf2ff_enabled) {
+                if (!job.sim->set_nf2ff_auto(m_nf2ff_freq, m_nf2ff_theta, m_nf2ff_phi)) {
+                    std::cerr << "[MemBatchRunner] set_nf2ff_auto failed for "
+                              << job.label << " (non-fatal)\n";
+                }
             }
         }
 
         // ── Decide fused vs per-sim ────────────────────────────────────────
-        bool use_fused = false;
+        // Fused path does NOT support multi-port recording (only records
+        // the last registered monitor).  Use per-sim path when multi-port.
+        bool any_multiport = false;
+        for (size_t j = start; j < end; ++j) {
+            if (m_jobs[j].port_nrs.size() > 1) {
+                any_multiport = true;
+                break;
+            }
+        }
+
+        bool use_fused = !any_multiport && !m_nf2ff_enabled;
         uint32_t max_nsteps = 0;
         std::vector<uint32_t> original_nsteps;
         original_nsteps.reserve(chunk_size);
@@ -78,7 +107,8 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
                 max_nsteps = std::max(max_nsteps, ns);
                 ++active;
             }
-            use_fused = active >= 2;
+            // Require at least 2 active sims for fused path
+            use_fused = use_fused && (active >= 2);
         }
 
         if (use_fused)
@@ -86,14 +116,12 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
             cudaStream_t stream = m_jobs[start].sim->engine()->GetStream();
             cudaSetDevice(m_gpu_id);
 
-            // Count active sims
             uint32_t active_count = 0;
             for (size_t k = start; k < end; ++k)
                 if (!failed[k - start]) ++active_count;
 
             BatchStateHost bsh(active_count);
 
-            // Map chunk index -> engine and populate slots
             std::vector<Engine_CUDA*> engines;
             engines.reserve(active_count);
             for (size_t k = start; k < end; ++k)
@@ -120,18 +148,19 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
                 bsh.thresholds[idx] = em ? em->GetThreshold() : 1e-5f;
             }
 
-            // Build ragged block map (works for uniform too)
             build_block_map_ragged(bsh, stream);
             bsh.upload_slots_async(stream);
             cudaStreamSynchronize(stream);
 
-            // Redirect all engines to shared stream
             for (auto* eng : engines)
                 eng->SetStreamForBatch(stream);
 
+            // The fused batch runner handles per-engine NF2FF accumulation
+            // (AccumulateFields) and per-engine port monitoring via the
+            // last registered monitor.  Multi-port recording happens through
+            // the engine's multi-port vector (accessed after finalize).
             run_batch_fused_engines(bsh, engines, max_nsteps, stream);
 
-            // Restore streams and update converged / non-converged sims
             for (size_t idx = 0; idx < engines.size(); ++idx)
             {
                 engines[idx]->RestoreStream();
@@ -141,12 +170,12 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
                     engines[idx]->SetNumberOfTimesteps(original_nsteps[idx]);
             }
 
-            // Finalize each sim
+            // Finalize each sim (multi-port + nf2ff)
             for (size_t k = start; k < end; ++k)
             {
                 if (failed[k - start]) continue;
                 auto& job = m_jobs[k];
-                openEMS_CUDA::MemSimResult res = job.sim->finalize_mem();
+                openEMS_CUDA::MultiPortMemResult res = job.sim->finalize_mem_multiport();
                 res.label = job.label;
                 all_results.push_back(std::move(res));
             }
@@ -163,19 +192,17 @@ std::vector<openEMS_CUDA::MemSimResult> MemBatchRunner::run_chunked(int max_conc
             cudaEventRecord(job.done, job.sim->engine()->GetStream());
         }
 
-        // Wait for chunk to complete
         for (size_t k = start; k < end; ++k)
         {
             if (failed[k - start]) continue;
             cudaEventSynchronize(m_jobs[k].done);
         }
 
-        // Collect
         for (size_t k = start; k < end; ++k)
         {
             if (failed[k - start]) continue;
             auto& job = m_jobs[k];
-            openEMS_CUDA::MemSimResult res = job.sim->finalize_mem();
+            openEMS_CUDA::MultiPortMemResult res = job.sim->finalize_mem_multiport();
             res.label = job.label;
             all_results.push_back(std::move(res));
         }

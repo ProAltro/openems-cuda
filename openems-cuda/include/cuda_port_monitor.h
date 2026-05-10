@@ -87,3 +87,40 @@ protected:
     void BuildGeometry(const unsigned int curr_start[3] = nullptr,
                        const unsigned int curr_stop[3] = nullptr);
 };
+
+// Fuses Record() across many CUDAPortMonitors into 2 kernel launches per
+// timestep (an init + a single atomic-accumulation kernel) instead of 6 per
+// port. Eliminates kernel-launch overhead which dominates inner-loop time
+// for arrays with many ports.
+//
+// Lifetime: built after all CUDAPortMonitors have been registered; borrows
+// non-owning pointers to them, advances their m_num_samples after each
+// Record(). Callers still use CUDAPortMonitor::FetchTimeSeries() unchanged.
+class FusedMultiPortMonitor
+{
+public:
+    FusedMultiPortMonitor(Engine_CUDA* eng,
+                          const std::vector<CUDAPortMonitor*>& monitors,
+                          size_t expected_steps);
+    ~FusedMultiPortMonitor();
+
+    void Record(unsigned int numTS);
+    void SetStream(cudaStream_t s) { m_stream = s; }
+
+private:
+    Engine_CUDA* m_eng;
+    cudaStream_t m_stream;
+    std::vector<CUDAPortMonitor*> m_monitors;   // borrowed
+
+    // Concatenated entries: 6 uints per entry = {i, j, k, comp, sign, packed},
+    // packed = (port_idx & 0xFFFF) | (field_type << 16)  (field 0=V, 1=C).
+    unsigned int* d_entries = nullptr;
+    size_t        m_n_entries = 0;
+
+    // Pointer tables, one slot per port → that port's d_volt_ts / d_curr_ts.
+    float**       d_v_ts_ptrs = nullptr;
+    float**       d_c_ts_ptrs = nullptr;
+    int           m_n_ports = 0;
+
+    size_t        m_step = 0;
+};

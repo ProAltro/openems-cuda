@@ -88,15 +88,41 @@ protected:
     std::vector<float> h_sin_phi;
     std::vector<float> h_cos_phi;
 
-    // Device DFT accumulators (flat: cell * n_freq * 3 + freq*3 + comp)
+    // Device DFT accumulators (flat: cell * n_freq * 3 + freq*3 + comp).
+    // Per-cell scaling (averaging coefficients, 1/dl_primal for E, weighted
+    // dual-mesh interpolation for H, plus the FD 2·dt factor) is folded into
+    // d_factors and applied inside the kernel — these buffers therefore hold
+    // physical E/H DFT coefficients directly.
     float2* d_E_dft = nullptr;
     float2* d_H_dft = nullptr;
 
     // Device surface geometry
     unsigned int* d_surf_pos = nullptr;   // [3][n_surf_cells]
     unsigned int* d_surf_face = nullptr;  // [n_surf_cells]  face 0..5
-    float*        d_surf_area = nullptr;  // [n_surf_cells]
+    float*        d_surf_area = nullptr;  // [n_surf_cells]  face area for equivalence
+    float*        d_factors  = nullptr;   // [6 * n_surf_cells]  E/H interp factors
     float*        d_freq = nullptr;       // [n_freq]
+
+    // Far-field buffers (allocated at construction, populated by
+    // ComputeFarField → nf2ff_precompute_kernel + nf2ff_integral_kernel).
+    float*  d_phys_xyz = nullptr;         // [3 * n_surf]  SoA: [x... y... z...]
+    float*  d_sin_theta = nullptr;        // [n_theta]
+    float*  d_cos_theta = nullptr;
+    float*  d_sin_phi = nullptr;          // [n_phi]
+    float*  d_cos_phi = nullptr;
+    float2* d_Js = nullptr;               // [(f*3+c) * n_surf + cell]
+    float2* d_Ms = nullptr;
+    float*  d_Ploc = nullptr;             // [f * n_surf + cell]
+    double2* d_Nt = nullptr;              // [(f * n_theta + tn) * n_phi + pn]
+    double2* d_Np = nullptr;
+    double2* d_Lt = nullptr;
+    double2* d_Lp = nullptr;
+
+    // Host-side mirrors used by ComputeFarField.
+    std::vector<unsigned int> m_h_face;   // [n_surf]   face index 0..5
+    std::vector<float>        m_h_area;   // [n_surf]   surface element area
+    std::vector<float>        h_phys_pos; // [3 * n_surf]  lines[d][pos[d]] − centre[d]
+
     size_t m_n_surf_cells = 0;
 
     // Host results after ComputeFarField()

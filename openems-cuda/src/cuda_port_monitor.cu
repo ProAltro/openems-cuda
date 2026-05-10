@@ -297,6 +297,162 @@ void CUDAPortMonitor::Record(unsigned int numTS)
     ++m_num_samples;
 }
 
+// ── Fused multi-port kernels ─────────────────────────────────────────────────
+// One init kernel zeroes 2·n_ports floats at the current step, then one
+// fused kernel atomicAdds every (port, V/C) entry into the right slot.
+// 2 launches per timestep total — vs 6·n_ports for the per-port path.
+
+__global__ void port_record_init_kernel(
+    float** __restrict__ v_ptrs,
+    float** __restrict__ c_ptrs,
+    int n_ports,
+    size_t step)
+{
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n_ports) return;
+    v_ptrs[p][step] = 0.0f;
+    c_ptrs[p][step] = 0.0f;
+}
+
+__global__ void port_record_fused_kernel(
+    const float* __restrict__ volt,
+    const float* __restrict__ curr,
+    const unsigned int* __restrict__ entries,
+    size_t n_entries,
+    uint32_t Nx, uint32_t Ny, uint32_t Nz,
+    float** __restrict__ v_ptrs,
+    float** __restrict__ c_ptrs,
+    size_t step)
+{
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n_entries) return;
+
+    unsigned int i        = entries[6*tid + 0];
+    unsigned int j        = entries[6*tid + 1];
+    unsigned int k        = entries[6*tid + 2];
+    unsigned int comp     = entries[6*tid + 3];
+    unsigned int sign_pos = entries[6*tid + 4];   // 1=+1, 0=-1
+    unsigned int packed   = entries[6*tid + 5];
+    unsigned int port_idx = packed & 0xFFFFu;
+    unsigned int is_curr  = (packed >> 16) & 1u;
+
+    const size_t Njk  = (size_t)Ny * Nz;
+    const size_t Nijk = (size_t)Nx * Njk;
+    size_t flat = (size_t)comp * Nijk + (size_t)i * Njk + (size_t)j * (size_t)Nz + k;
+
+    const float val  = is_curr ? curr[flat] : volt[flat];
+    const float sign = (sign_pos == 1u) ? 1.0f : -1.0f;
+    float* tgt = is_curr ? c_ptrs[port_idx] : v_ptrs[port_idx];
+    atomicAdd(tgt + step, sign * val);
+}
+
+FusedMultiPortMonitor::FusedMultiPortMonitor(
+    Engine_CUDA* eng,
+    const std::vector<CUDAPortMonitor*>& monitors,
+    size_t expected_steps)
+    : m_eng(eng), m_stream(eng->GetStream()), m_monitors(monitors)
+{
+    m_n_ports = (int)monitors.size();
+    if (m_n_ports == 0) return;
+
+    // Pre-grow each per-port time-series buffer so writes never realloc.
+    for (auto* pm : m_monitors)
+        pm->PrepareForCapture(expected_steps);
+
+    // Build concatenated entries by reading back each port's geometry.
+    std::vector<unsigned int> all;
+    for (int p = 0; p < m_n_ports; ++p)
+    {
+        CUDAPortMonitor* pm = m_monitors[p];
+
+        // Voltage entries (4 uints each in d_volt_pos: i, j, k, comp, sign).
+        // d_volt_pos layout from BuildGeometry(): {i, j, k, comp, sign} per entry.
+        unsigned int n_v = pm->GetNVolt();
+        if (n_v > 0)
+        {
+            std::vector<unsigned int> v(5 * n_v);
+            cudaMemcpy(v.data(), pm->GetVoltPos(), v.size() * sizeof(unsigned int),
+                       cudaMemcpyDeviceToHost);
+            for (unsigned int e = 0; e < n_v; ++e)
+            {
+                all.push_back(v[5*e + 0]);
+                all.push_back(v[5*e + 1]);
+                all.push_back(v[5*e + 2]);
+                all.push_back(v[5*e + 3]);
+                all.push_back(v[5*e + 4]);
+                all.push_back((unsigned int)p);          // field_type=0 (volt)
+            }
+        }
+        unsigned int n_c = pm->GetNCurr();
+        if (n_c > 0)
+        {
+            std::vector<unsigned int> c(5 * n_c);
+            cudaMemcpy(c.data(), pm->GetCurrEdges(), c.size() * sizeof(unsigned int),
+                       cudaMemcpyDeviceToHost);
+            for (unsigned int e = 0; e < n_c; ++e)
+            {
+                all.push_back(c[5*e + 0]);
+                all.push_back(c[5*e + 1]);
+                all.push_back(c[5*e + 2]);
+                all.push_back(c[5*e + 3]);
+                all.push_back(c[5*e + 4]);
+                all.push_back((unsigned int)p | (1u << 16));  // field_type=1 (curr)
+            }
+        }
+    }
+    m_n_entries = all.size() / 6;
+    if (m_n_entries > 0)
+    {
+        cudaMalloc(&d_entries, all.size() * sizeof(unsigned int));
+        cudaMemcpy(d_entries, all.data(), all.size() * sizeof(unsigned int),
+                   cudaMemcpyHostToDevice);
+    }
+
+    // Pointer tables (small).
+    std::vector<float*> v_ptrs(m_n_ports), c_ptrs(m_n_ports);
+    for (int p = 0; p < m_n_ports; ++p)
+    {
+        v_ptrs[p] = m_monitors[p]->GetVoltTSDev();
+        c_ptrs[p] = m_monitors[p]->GetCurrTSDev();
+    }
+    cudaMalloc(&d_v_ts_ptrs, m_n_ports * sizeof(float*));
+    cudaMalloc(&d_c_ts_ptrs, m_n_ports * sizeof(float*));
+    cudaMemcpy(d_v_ts_ptrs, v_ptrs.data(), m_n_ports * sizeof(float*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_c_ts_ptrs, c_ptrs.data(), m_n_ports * sizeof(float*), cudaMemcpyHostToDevice);
+}
+
+FusedMultiPortMonitor::~FusedMultiPortMonitor()
+{
+    cudaFree(d_entries);
+    cudaFree(d_v_ts_ptrs);
+    cudaFree(d_c_ts_ptrs);
+}
+
+void FusedMultiPortMonitor::Record(unsigned int /*numTS*/)
+{
+    if (m_n_ports == 0) return;
+
+    {
+        unsigned int b = (m_n_ports < 256) ? (unsigned int)m_n_ports : 256u;
+        unsigned int g = (unsigned int)((m_n_ports + b - 1) / b);
+        port_record_init_kernel<<<g, b, 0, m_stream>>>(
+            d_v_ts_ptrs, d_c_ts_ptrs, m_n_ports, m_step);
+    }
+    if (m_n_entries > 0)
+    {
+        unsigned int block = 256;
+        unsigned int grid  = (unsigned int)((m_n_entries + block - 1) / block);
+        port_record_fused_kernel<<<grid, block, 0, m_stream>>>(
+            m_eng->GetVoltDevPtr(), m_eng->GetCurrDevPtr(),
+            d_entries, m_n_entries,
+            m_eng->GetNx(), m_eng->GetNy(), m_eng->GetNz(),
+            d_v_ts_ptrs, d_c_ts_ptrs, m_step);
+    }
+    ++m_step;
+    for (auto* pm : m_monitors)
+        pm->AdvanceSampleCount(1);
+}
+
 std::pair<std::vector<float>, std::vector<float>> CUDAPortMonitor::FetchTimeSeries()
 {
     std::vector<float> volt(m_num_samples);

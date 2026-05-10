@@ -6,6 +6,7 @@
 #include "cuda_array.cuh"
 
 class CUDAPortMonitor;
+class FusedMultiPortMonitor;
 class CUDANF2FF;
 class CUDAEnergyMonitor;
 
@@ -103,11 +104,23 @@ public:
     // Synchronous on the engine stream.
     void DownloadFields();
 
-    // Register a port monitor to be called during IterateTS.
-    // Set nullptr to disable.
+    // Register a single port monitor (legacy — clears multi-port list).
+    // Set nullptr to disable all.
     void SetPortMonitor(CUDAPortMonitor* mon, unsigned int record_interval = 1);
-    CUDAPortMonitor* GetPortMonitor() const { return m_port_monitor; }
+    // Register an additional port monitor (multi-port mode).
+    void AddPortMonitor(CUDAPortMonitor* mon, unsigned int record_interval = 1);
+    // Clear all port monitors.
+    void ClearPortMonitors();
+    CUDAPortMonitor* GetPortMonitor() const { return m_port_monitors.empty() ? nullptr : m_port_monitors.back(); }
+    const std::vector<CUDAPortMonitor*>& GetPortMonitors() const { return m_port_monitors; }
     unsigned int GetPortInterval() const { return m_port_interval; }
+
+    // Build the fused multi-port recorder. Must be called after all port
+    // monitors are registered and before IterateTS — pre-grows each port's
+    // time-series buffer to expected_steps and replaces the per-port loop
+    // with 2 kernel launches per timestep total. Costs nothing for single
+    // port (kept on the per-port path then). Pass 0 to tear it down.
+    void BuildFusedPortMonitor(size_t expected_steps);
 
     // Register an NF2FF monitor to be called during IterateTS.
     // Set nullptr to disable.
@@ -124,6 +137,12 @@ public:
     // Register an energy monitor for early stopping.
     void SetEnergyMonitor(CUDAEnergyMonitor* mon);
     CUDAEnergyMonitor* GetEnergyMonitor() const { return m_energy_monitor; }
+
+    // CPU field cache: after DownloadFields(), GetVolt/GetCurr read from
+    // CPU mirror arrays instead of doing individual GPU↔CPU transfers.
+    // This is essential when the processing pipeline (pa->Process()) reads
+    // thousands of field values per timestep.
+    void SetFieldCache(bool on) { m_field_cache = on; }
 
 protected:
     Engine_CUDA(const Operator* op, int gpu_id, cudaStream_t stream);
@@ -151,11 +170,14 @@ protected:
     CudaArray<FDTD_FLOAT> d_iv;
 
     // In-memory monitoring (optional — skips file I/O)
-    CUDAPortMonitor* m_port_monitor = nullptr;
+    // Multi-port: all monitors are called during IterateTS.
+    std::vector<CUDAPortMonitor*> m_port_monitors;
+    FusedMultiPortMonitor* m_fused_port_mon = nullptr;  // owned
     unsigned int     m_port_interval = 1;
     CUDANF2FF*       m_nf2ff = nullptr;
     unsigned int     m_nf2ff_interval = 1;
     std::function<void(unsigned int)> m_ts_callback;
     unsigned int     m_ts_callback_interval = 1;
     CUDAEnergyMonitor* m_energy_monitor = nullptr;
+    bool m_field_cache = false;
 };

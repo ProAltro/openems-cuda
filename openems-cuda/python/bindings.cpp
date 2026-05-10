@@ -63,18 +63,50 @@ PYBIND11_MODULE(pyopenems_cuda, m)
                 s.curr.data());
         }, "H-field as numpy array [3, Nx, Ny, Nz]");
 
-    // ── MemSimResult ──────────────────────────────────────────────────────
+    // ── MemSimResult (legacy single-port) ─────────────────────────────────
     py::class_<openEMS_CUDA::MemSimResult>(m, "MemSimResult")
         .def_readonly("voltage", &openEMS_CUDA::MemSimResult::voltage,
-                      "Port voltage time series.")
+                       "Port voltage time series.")
         .def_readonly("current", &openEMS_CUDA::MemSimResult::current,
-                      "Port current time series.")
+                       "Port current time series.")
         .def_readonly("dt", &openEMS_CUDA::MemSimResult::dt,
-                      "FDTD timestep in seconds.")
+                       "FDTD timestep in seconds.")
         .def_readonly("nsteps", &openEMS_CUDA::MemSimResult::nsteps,
-                      "Number of timesteps executed.")
+                       "Number of timesteps executed.")
         .def_readonly("label", &openEMS_CUDA::MemSimResult::label,
-                      "Simulation label.");
+                       "Simulation label.");
+
+    // ── MultiPortMemResult ─────────────────────────────────────────────────
+    py::class_<openEMS_CUDA::MultiPortMemResult>(m, "MultiPortMemResult")
+        .def_readonly("port_voltages", &openEMS_CUDA::MultiPortMemResult::port_voltages,
+                       "List of port voltage time series [n_ports][n_samples].")
+        .def_readonly("port_currents", &openEMS_CUDA::MultiPortMemResult::port_currents,
+                       "List of port current time series [n_ports][n_samples].")
+        .def_readonly("port_numbers", &openEMS_CUDA::MultiPortMemResult::port_numbers,
+                       "Port numbers corresponding to each entry.")
+        .def_readonly("dt", &openEMS_CUDA::MultiPortMemResult::dt,
+                       "FDTD timestep in seconds.")
+        .def_readonly("nsteps", &openEMS_CUDA::MultiPortMemResult::nsteps,
+                       "Number of timesteps executed.")
+        .def_readonly("label", &openEMS_CUDA::MultiPortMemResult::label,
+                       "Simulation label.")
+        // NF2FF results
+        .def_readonly("nf2ff_E_theta", &openEMS_CUDA::MultiPortMemResult::nf2ff_E_theta,
+                       "NF2FF E_theta complex array [n_freq][n_theta][n_phi].")
+        .def_readonly("nf2ff_E_phi", &openEMS_CUDA::MultiPortMemResult::nf2ff_E_phi,
+                       "NF2FF E_phi complex array [n_freq][n_theta][n_phi].")
+        .def_readonly("nf2ff_P_rad", &openEMS_CUDA::MultiPortMemResult::nf2ff_P_rad,
+                       "NF2FF radiated power density [n_freq][n_theta][n_phi].")
+        .def_readonly("nf2ff_rad_power", &openEMS_CUDA::MultiPortMemResult::nf2ff_rad_power,
+                       "Total radiated power per frequency [n_freq].")
+        .def_readonly("nf2ff_max_dir", &openEMS_CUDA::MultiPortMemResult::nf2ff_max_dir,
+                       "Maximum directivity per frequency [n_freq].")
+        .def_readonly("nf2ff_n_theta", &openEMS_CUDA::MultiPortMemResult::nf2ff_n_theta,
+                       "Number of theta angles in NF2FF.")
+        .def_readonly("nf2ff_n_phi", &openEMS_CUDA::MultiPortMemResult::nf2ff_n_phi,
+                       "Number of phi angles in NF2FF.")
+        .def_readonly("nf2ff_n_freq", &openEMS_CUDA::MultiPortMemResult::nf2ff_n_freq,
+                       "Number of frequencies in NF2FF.");
 
     // ── CUDASimulation ────────────────────────────────────────────────────
     py::class_<openEMS_CUDA>(m, "CUDASimulation")
@@ -85,38 +117,55 @@ PYBIND11_MODULE(pyopenems_cuda, m)
         .def("run",   &openEMS_CUDA::run,
              "Run all timesteps synchronously (writes probe files).")
          .def("run_mem", [](openEMS_CUDA& self,
-                            std::array<unsigned int, 3> start,
-                            std::array<unsigned int, 3> stop,
-                            unsigned int port_dir,
-                            unsigned int record_interval) {
+                             std::array<unsigned int, 3> start,
+                             std::array<unsigned int, 3> stop,
+                             unsigned int port_dir,
+                             unsigned int record_interval) {
             return self.run_mem(start.data(), stop.data(), port_dir, record_interval);
         }, py::arg("port_start"), py::arg("port_stop"), py::arg("port_dir"),
            py::arg("record_interval") = 1,
-           "In-memory run: no file I/O. Records port V/I on GPU.")
+           "In-memory run: no file I/O. Records one port V/I on GPU.")
         .def("run_mem_auto", &openEMS_CUDA::run_mem_auto,
              py::arg("port_nr"), py::arg("record_interval") = 1,
-             "Auto-detect port geometry from processing array and run in-memory.")
+             "Auto-detect port geometry and run in-memory (single port).")
         .def("prepare_mem_auto", &openEMS_CUDA::prepare_mem_auto,
              py::arg("port_nr"), py::arg("record_interval") = 1,
-             "CPU-only setup: auto-detect port, create monitor, InitAll, PreProcess.")
+             "CPU-only setup for one port.")
         .def("execute_async", &openEMS_CUDA::execute_async,
              "Non-blocking launch of IterateTS_Async on the engine stream.")
         .def("finalize_mem", &openEMS_CUDA::finalize_mem,
              "Sync stream, download V/I, detach monitor. Returns MemSimResult.")
+
+        // Multi-port + NF2FF API
+        .def("prepare_mem_multiport", &openEMS_CUDA::prepare_mem_multiport,
+             py::arg("port_nrs"), py::arg("record_interval") = 1,
+             "Auto-detect multiple ports and create monitors for each.")
+        .def("set_nf2ff_auto", &openEMS_CUDA::set_nf2ff_auto,
+             py::arg("freq"), py::arg("theta_deg"), py::arg("phi_deg"),
+             "Auto-detect NF2FF box and attach to engine (no simulation run).")
+        .def("finalize_mem_multiport", &openEMS_CUDA::finalize_mem_multiport,
+             "Sync stream, download multi-port V/I + NF2FF. Returns MultiPortMemResult.")
+
+        // Legacy port accessors (single-port)
         .def("get_port_voltage", &openEMS_CUDA::get_port_voltage,
              "Return port voltage time series (after run_mem).")
          .def("get_port_current", &openEMS_CUDA::get_port_current,
               "Return port current time series (after run_mem).")
+         // Standalone NF2FF
          .def("run_nf2ff", [](openEMS_CUDA& self,
-                              std::array<unsigned int, 3> box_start,
-                              std::array<unsigned int, 3> box_stop,
-                              std::vector<float> freq,
-                              std::vector<float> theta_deg,
-                              std::vector<float> phi_deg) {
-              return self.run_nf2ff(box_start.data(), box_stop.data(), freq, theta_deg, phi_deg);
-         }, py::arg("box_start"), py::arg("box_stop"), py::arg("freq"),
-            py::arg("theta_deg"), py::arg("phi_deg"),
-            "Run NF2FF: near-to-far-field transformation on GPU.")
+                               std::array<unsigned int, 3> box_start,
+                               std::array<unsigned int, 3> box_stop,
+                               std::vector<float> freq,
+                               std::vector<float> theta_deg,
+                               std::vector<float> phi_deg) {
+               return self.run_nf2ff(box_start.data(), box_stop.data(), freq, theta_deg, phi_deg);
+          }, py::arg("box_start"), py::arg("box_stop"), py::arg("freq"),
+             py::arg("theta_deg"), py::arg("phi_deg"),
+             "Run NF2FF: near-to-far-field transformation on GPU.")
+         // Hybrid run (GPU FDTD + standard file-I/O processing)
+         .def("run_with_processing", &openEMS_CUDA::run_with_processing,
+              "Run with GPU FDTD + standard processing (writes nf2ff/probe files).")
+         // NF2FF result accessors
          .def("get_nf2ff_E_theta", &openEMS_CUDA::get_nf2ff_E_theta,
               "Return NF2FF E_theta complex array [n_freq][n_theta][n_phi].")
          .def("get_nf2ff_E_phi", &openEMS_CUDA::get_nf2ff_E_phi,
@@ -129,6 +178,8 @@ PYBIND11_MODULE(pyopenems_cuda, m)
               "Return maximum directivity per frequency [n_freq].")
          .def("get_nsteps", &openEMS_CUDA::get_nsteps,
               "Max number of timesteps.")
+         .def("get_actual_nsteps", &openEMS_CUDA::get_actual_nsteps,
+              "Actual timesteps executed (after run).")
          .def("get_timestep", &openEMS_CUDA::get_timestep,
               "FDTD timestep in seconds.");
 
@@ -143,20 +194,28 @@ PYBIND11_MODULE(pyopenems_cuda, m)
              py::arg("max_concurrent") = 4,
              "Launch all queued simulations and return field snapshots.");
 
-    // ── MemBatchRunner (in-memory V/I, PyTorch-style) ─────────────────────
+    // ── MemBatchRunner (in-memory multi-port, PyTorch-style) ──────────────
     struct PyMemBatchRunner
     {
         explicit PyMemBatchRunner(int gpu_id = 0)
             : runner(gpu_id), m_gpu_id(gpu_id) {}
 
-        void add(openEMS_CUDA* sim, unsigned int port_nr,
+        void add(openEMS_CUDA* sim,
+                 const std::vector<unsigned int>& port_nrs,
                  unsigned int record_interval = 1,
                  const std::string& label = "")
         {
-            runner.add(sim, port_nr, record_interval, label);
+            runner.add(sim, port_nrs, record_interval, label);
         }
 
-        std::vector<openEMS_CUDA::MemSimResult> run(int max_concurrent = 4)
+        void set_nf2ff_all(const std::vector<float>& freq,
+                           const std::vector<float>& theta_deg,
+                           const std::vector<float>& phi_deg)
+        {
+            runner.set_nf2ff_all(freq, theta_deg, phi_deg);
+        }
+
+        std::vector<openEMS_CUDA::MultiPortMemResult> run(int max_concurrent = 4)
         {
             return runner.run_chunked(max_concurrent);
         }
@@ -174,13 +233,16 @@ PYBIND11_MODULE(pyopenems_cuda, m)
         .def(py::init<int>(), py::arg("gpu_id") = 0)
         .def_readonly("gpu_id", &PyMemBatchRunner::m_gpu_id)
         .def("add", &PyMemBatchRunner::add,
-             py::arg("sim"), py::arg("port_nr"),
+             py::arg("sim"), py::arg("port_nrs"),
              py::arg("record_interval") = 1,
              py::arg("label") = "",
-             "Queue a prepared CUDASimulation for in-memory batch execution.")
+             "Queue a CUDASimulation with multiple ports for batch execution.")
+        .def("set_nf2ff_all", &PyMemBatchRunner::set_nf2ff_all,
+             py::arg("freq"), py::arg("theta_deg"), py::arg("phi_deg"),
+             "Enable NF2FF for all queued simulations.")
         .def("run", &PyMemBatchRunner::run,
              py::arg("max_concurrent") = 4,
-             "Run all queued simulations in chunks and return MemSimResult list.")
+             "Run all queued simulations and return MultiPortMemResult list.")
         .def("clear", &PyMemBatchRunner::clear,
              "Remove all queued simulations.");
 }
