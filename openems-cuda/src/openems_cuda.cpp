@@ -12,6 +12,7 @@
 #include "Common/processfields.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include <sys/time.h>
@@ -26,6 +27,35 @@ public:
     using openEMS::NrTS;
     using openEMS::endCrit;
 };
+
+namespace {
+constexpr unsigned int kEnergyCheckInterval = 100;
+
+unsigned int conservative_min_stop_ts(openEMS* fdtd)
+{
+    auto* acc = static_cast<openEMS_accessor*>(fdtd);
+    if (!acc || !acc->FDTD_Op || !acc->FDTD_Op->GetExcitationSignal())
+        return 0;
+
+    unsigned int excite_len = acc->FDTD_Op->GetExcitationSignal()->GetLength();
+    if (excite_len == 0)
+        return 0;
+
+    return std::min(excite_len + kEnergyCheckInterval, acc->NrTS);
+}
+
+CUDAEnergyMonitor* make_energy_monitor(Engine_CUDA* engine, openEMS* fdtd)
+{
+    auto* acc = static_cast<openEMS_accessor*>(fdtd);
+    if (!acc || acc->endCrit <= 0.0)
+        return nullptr;
+
+    float threshold_db = 10.0f * std::log10((float)acc->endCrit);
+    auto* monitor = new CUDAEnergyMonitor(engine, threshold_db, kEnergyCheckInterval);
+    monitor->SetMinStopTimestep(conservative_min_stop_ts(fdtd));
+    return monitor;
+}
+}
 
 // ── openEMS_CUDA ──────────────────────────────────────────────────────────────
 
@@ -108,12 +138,8 @@ void openEMS_CUDA::run()
 
     // Set up energy monitor for early stopping
     delete m_energy_monitor;
-    m_energy_monitor = nullptr;
-    if (acc->endCrit > 0.0) {
-        float threshold_db = 10.0f * std::log10((float)acc->endCrit);
-        m_energy_monitor = new CUDAEnergyMonitor(m_engine, threshold_db, 100);
-        m_engine->SetEnergyMonitor(m_energy_monitor);
-    }
+    m_energy_monitor = make_energy_monitor(m_engine, m_fdtd);
+    m_engine->SetEnergyMonitor(m_energy_monitor);
 
     pa->InitAll();
     pa->PreProcess();
@@ -384,12 +410,8 @@ bool openEMS_CUDA::prepare_mem_auto(unsigned int port_nr, unsigned int record_in
     m_engine->SetPortMonitor(m_port_monitor, record_interval);
 
     delete m_energy_monitor;
-    m_energy_monitor = nullptr;
-    if (acc->endCrit > 0.0) {
-        float threshold_db = 10.0f * std::log10((float)acc->endCrit);
-        m_energy_monitor = new CUDAEnergyMonitor(m_engine, threshold_db, 100);
-        m_engine->SetEnergyMonitor(m_energy_monitor);
-    }
+    m_energy_monitor = make_energy_monitor(m_engine, m_fdtd);
+    m_engine->SetEnergyMonitor(m_energy_monitor);
 
     pa->InitAll();
     pa->PreProcess();
@@ -512,12 +534,8 @@ bool openEMS_CUDA::prepare_mem_multiport(const std::vector<unsigned int>& port_n
 
     // Energy monitor for early stopping
     delete m_energy_monitor;
-    m_energy_monitor = nullptr;
-    if (acc->endCrit > 0.0) {
-        float threshold_db = 10.0f * std::log10((float)acc->endCrit);
-        m_energy_monitor = new CUDAEnergyMonitor(m_engine, threshold_db, 100);
-        m_engine->SetEnergyMonitor(m_energy_monitor);
-    }
+    m_energy_monitor = make_energy_monitor(m_engine, m_fdtd);
+    m_engine->SetEnergyMonitor(m_energy_monitor);
 
     pa->InitAll();
     pa->PreProcess();
@@ -685,12 +703,8 @@ bool openEMS_CUDA::run_with_processing()
 
     // Energy monitor for early stopping
     delete m_energy_monitor;
-    m_energy_monitor = nullptr;
-    if (acc->endCrit > 0.0) {
-        float threshold_db = 10.0f * std::log10((float)acc->endCrit);
-        m_energy_monitor = new CUDAEnergyMonitor(m_engine, threshold_db, 100);
-        m_engine->SetEnergyMonitor(m_energy_monitor);
-    }
+    m_energy_monitor = make_energy_monitor(m_engine, m_fdtd);
+    m_engine->SetEnergyMonitor(m_energy_monitor);
 
     pa->InitAll();
     pa->PreProcess();

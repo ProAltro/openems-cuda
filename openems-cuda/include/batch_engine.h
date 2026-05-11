@@ -95,6 +95,7 @@ struct BatchStateHost {
     std::vector<unsigned int> peak_step;
     std::vector<unsigned int> converged_step;
     std::vector<unsigned int> last_check_ts;
+    std::vector<unsigned int> min_stop_ts;
     std::vector<bool> converged;
     std::vector<float> thresholds;
     bool all_converged = false;

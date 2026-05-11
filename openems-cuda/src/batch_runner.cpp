@@ -131,6 +131,7 @@ std::vector<FieldSnapshot> BatchRunner::run_chunked_fused(size_t start, size_t e
 
         CUDAEnergyMonitor* em = eng->GetEnergyMonitor();
         bsh.thresholds[idx] = em ? em->GetThreshold() : 1e-5f;
+        bsh.min_stop_ts[idx] = em ? em->GetMinStopTimestep() : 0u;
     }
 
     // Build block map (uniform for Phase 1; ragged for Phase 2+).

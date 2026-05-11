@@ -35,12 +35,15 @@ public:
     void SetStream(cudaStream_t s) { m_stream = s; }
 
     float GetThreshold() const { return m_threshold; }
+    unsigned int GetMinStopTimestep() const { return m_min_stop_ts; }
+    void SetMinStopTimestep(unsigned int ts) { m_min_stop_ts = ts; }
 
 private:
     Engine_CUDA* m_eng;
     cudaStream_t m_stream;
     float        m_threshold;      // linear ratio (e.g. 1e-5)
     unsigned int m_check_interval;
+    unsigned int m_min_stop_ts = 0;
 
     float  m_peak_energy = 0.0f;
     float  m_last_energy = 0.0f;

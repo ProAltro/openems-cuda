@@ -140,6 +140,7 @@ std::vector<openEMS_CUDA::MultiPortMemResult> MemBatchRunner::run_chunked(int ma
                 }
                 CUDAEnergyMonitor* em = eng->GetEnergyMonitor();
                 bsh.thresholds[idx] = em ? em->GetThreshold() : 1e-5f;
+                bsh.min_stop_ts[idx] = em ? em->GetMinStopTimestep() : 0u;
             }
 
             build_block_map_ragged(bsh, stream);

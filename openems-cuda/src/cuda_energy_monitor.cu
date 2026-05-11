@@ -123,6 +123,9 @@ bool CUDAEnergyMonitor::CheckConvergence(unsigned int current_ts)
         return false;
     }
 
+    if (current_ts < m_min_stop_ts)
+        return false;
+
     // Only allow convergence if:
     // 1. We have a non-zero peak energy
     // 2. The energy has been decreasing for at least one check interval

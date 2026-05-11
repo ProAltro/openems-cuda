@@ -122,6 +122,7 @@ BatchStateHost::BatchStateHost(uint32_t num_sims)
     peak_step.assign(num_sims, 0u);
     converged_step.assign(num_sims, 0u);
     last_check_ts.assign(num_sims, 0u);
+    min_stop_ts.assign(num_sims, 0u);
     converged.assign(num_sims, false);
     thresholds.assign(num_sims, 1e-5f);
 
@@ -444,6 +445,7 @@ bool update_active_flags_host(BatchStateHost& bsh, unsigned int current_ts)
         }
 
         if (bsh.peak_energy[s] > 0.0f &&
+            current_ts >= bsh.min_stop_ts[s] &&
             current_ts > bsh.peak_step[s] + 100 &&
             energy / bsh.peak_energy[s] < bsh.thresholds[s])
         {
