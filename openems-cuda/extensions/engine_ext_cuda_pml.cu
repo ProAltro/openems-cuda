@@ -38,124 +38,143 @@ size_t pml_idx(uint32_t n, uint32_t li, uint32_t lj, uint32_t lk,
 }
 
 // ── DoPreVoltageUpdates kernel ────────────────────────────────────────────────
-// Mirrors engine_ext_upml.cpp:DoPreVoltageUpdatesImpl
-// Swap volt[global_pos] with volt_flux[local_pos] through a 3-register dance:
-//   new_flux   = vv[loc] * volt[pos] - vvfo[loc] * flux[loc]
-//   volt[pos]  = flux[loc]    (volt now holds the OLD flux for the Yee update)
-//   flux[loc]  = new_flux
+// Coalesced mapping: threadIdx.x -> lk (contiguous Z axis), y -> lj, z -> li.
 __global__ void pml_pre_voltage_kernel(
-    float*       volt,            // global E-field array
-    float*       volt_flux,       // PML flux array (PML-local)
-    const float* vv,              // PML coefficients (PML-local)
-    const float* vvfo,
-    uint32_t sx, uint32_t sy, uint32_t sz,   // PML start in global coords
-    uint32_t pNx, uint32_t pNy, uint32_t pNz, // PML region size
-    uint32_t gNx, uint32_t gNy, uint32_t gNz) // global grid size
-{
-    const uint32_t li = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t lj = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t lk = blockIdx.z * blockDim.z + threadIdx.z;
-    if (li >= pNx || lj >= pNy || lk >= pNz) return;
-
-    const uint32_t gi = li + sx, gj = lj + sy, gk = lk + sz;
-
-    for (uint32_t n = 0; n < 3; ++n)
-    {
-        size_t gidx = global_idx(n, gi, gj, gk, gNy, gNz, gNx);
-        size_t pidx = pml_idx  (n, li, lj, lk, pNy, pNz, pNx);
-
-        float f_help = __ldg(&vv[pidx]) * volt[gidx]
-                     - __ldg(&vvfo[pidx]) * volt_flux[pidx];
-        volt[gidx]      = volt_flux[pidx];
-        volt_flux[pidx] = f_help;
-    }
-}
-
-// ── DoPostVoltageUpdates kernel ───────────────────────────────────────────────
-// Mirrors engine_ext_upml.cpp:DoPostVoltageUpdatesImpl
-// After the Yee update ran on the modified volt[] values, combine with vvfn:
-//   old_flux         = flux[loc]
-//   flux[loc]        = volt[pos]          (store the Yee result as new flux)
-//   volt[pos]        = old_flux + vvfn * flux[loc]
-__global__ void pml_post_voltage_kernel(
-    float*       volt,
-    float*       volt_flux,
-    const float* vvfn,
+    float*       __restrict__ volt,
+    float*       __restrict__ volt_flux,
+    const float* __restrict__ vv,
+    const float* __restrict__ vvfo,
     uint32_t sx, uint32_t sy, uint32_t sz,
     uint32_t pNx, uint32_t pNy, uint32_t pNz,
     uint32_t gNx, uint32_t gNy, uint32_t gNz)
 {
-    const uint32_t li = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lk = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t lj = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t lk = blockIdx.z * blockDim.z + threadIdx.z;
+    const uint32_t li = blockIdx.z * blockDim.z + threadIdx.z;
     if (li >= pNx || lj >= pNy || lk >= pNz) return;
 
-    const uint32_t gi = li + sx, gj = lj + sy, gk = lk + sz;
+    const size_t gNjk  = (size_t)gNy * gNz;
+    const size_t gNijk = (size_t)gNx * gNjk;
+    const size_t pNjk  = (size_t)pNy * pNz;
+    const size_t pNijk = (size_t)pNx * pNjk;
 
+    size_t gidx = (size_t)(li + sx) * gNjk + (size_t)(lj + sy) * gNz + (lk + sz);
+    size_t pidx = (size_t)li * pNjk + (size_t)lj * pNz + lk;
+
+    #pragma unroll
     for (uint32_t n = 0; n < 3; ++n)
     {
-        size_t gidx = global_idx(n, gi, gj, gk, gNy, gNz, gNx);
-        size_t pidx = pml_idx  (n, li, lj, lk, pNy, pNz, pNx);
+        float f_old  = volt_flux[pidx];
+        float v_old  = volt[gidx];
+        float f_help = __ldg(&vv[pidx]) * v_old - __ldg(&vvfo[pidx]) * f_old;
+        volt[gidx]      = f_old;
+        volt_flux[pidx] = f_help;
+        gidx += gNijk;
+        pidx += pNijk;
+    }
+}
 
-        float f_help    = volt_flux[pidx];
-        volt_flux[pidx] = volt[gidx];
-        volt[gidx]      = f_help + __ldg(&vvfn[pidx]) * volt_flux[pidx];
+// ── DoPostVoltageUpdates kernel ───────────────────────────────────────────────
+__global__ void pml_post_voltage_kernel(
+    float*       __restrict__ volt,
+    float*       __restrict__ volt_flux,
+    const float* __restrict__ vvfn,
+    uint32_t sx, uint32_t sy, uint32_t sz,
+    uint32_t pNx, uint32_t pNy, uint32_t pNz,
+    uint32_t gNx, uint32_t gNy, uint32_t gNz)
+{
+    const uint32_t lk = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lj = blockIdx.y * blockDim.y + threadIdx.y;
+    const uint32_t li = blockIdx.z * blockDim.z + threadIdx.z;
+    if (li >= pNx || lj >= pNy || lk >= pNz) return;
+
+    const size_t gNjk  = (size_t)gNy * gNz;
+    const size_t gNijk = (size_t)gNx * gNjk;
+    const size_t pNjk  = (size_t)pNy * pNz;
+    const size_t pNijk = (size_t)pNx * pNjk;
+
+    size_t gidx = (size_t)(li + sx) * gNjk + (size_t)(lj + sy) * gNz + (lk + sz);
+    size_t pidx = (size_t)li * pNjk + (size_t)lj * pNz + lk;
+
+    #pragma unroll
+    for (uint32_t n = 0; n < 3; ++n)
+    {
+        float f_help = volt_flux[pidx];
+        float v_new  = volt[gidx];
+        volt_flux[pidx] = v_new;
+        volt[gidx]      = f_help + __ldg(&vvfn[pidx]) * v_new;
+        gidx += gNijk;
+        pidx += pNijk;
     }
 }
 
 // ── DoPreCurrentUpdates kernel ────────────────────────────────────────────────
 __global__ void pml_pre_current_kernel(
-    float*       curr,
-    float*       curr_flux,
-    const float* ii,
-    const float* iifo,
+    float*       __restrict__ curr,
+    float*       __restrict__ curr_flux,
+    const float* __restrict__ ii,
+    const float* __restrict__ iifo,
     uint32_t sx, uint32_t sy, uint32_t sz,
     uint32_t pNx, uint32_t pNy, uint32_t pNz,
     uint32_t gNx, uint32_t gNy, uint32_t gNz)
 {
-    const uint32_t li = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lk = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t lj = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t lk = blockIdx.z * blockDim.z + threadIdx.z;
+    const uint32_t li = blockIdx.z * blockDim.z + threadIdx.z;
     if (li >= pNx || lj >= pNy || lk >= pNz) return;
 
-    const uint32_t gi = li + sx, gj = lj + sy, gk = lk + sz;
+    const size_t gNjk  = (size_t)gNy * gNz;
+    const size_t gNijk = (size_t)gNx * gNjk;
+    const size_t pNjk  = (size_t)pNy * pNz;
+    const size_t pNijk = (size_t)pNx * pNjk;
 
+    size_t gidx = (size_t)(li + sx) * gNjk + (size_t)(lj + sy) * gNz + (lk + sz);
+    size_t pidx = (size_t)li * pNjk + (size_t)lj * pNz + lk;
+
+    #pragma unroll
     for (uint32_t n = 0; n < 3; ++n)
     {
-        size_t gidx = global_idx(n, gi, gj, gk, gNy, gNz, gNx);
-        size_t pidx = pml_idx  (n, li, lj, lk, pNy, pNz, pNx);
-
-        float f_help = __ldg(&ii[pidx]) * curr[gidx]
-                     - __ldg(&iifo[pidx]) * curr_flux[pidx];
-        curr[gidx]      = curr_flux[pidx];
+        float f_old  = curr_flux[pidx];
+        float c_old  = curr[gidx];
+        float f_help = __ldg(&ii[pidx]) * c_old - __ldg(&iifo[pidx]) * f_old;
+        curr[gidx]      = f_old;
         curr_flux[pidx] = f_help;
+        gidx += gNijk;
+        pidx += pNijk;
     }
 }
 
 // ── DoPostCurrentUpdates kernel ───────────────────────────────────────────────
 __global__ void pml_post_current_kernel(
-    float*       curr,
-    float*       curr_flux,
-    const float* iifn,
+    float*       __restrict__ curr,
+    float*       __restrict__ curr_flux,
+    const float* __restrict__ iifn,
     uint32_t sx, uint32_t sy, uint32_t sz,
     uint32_t pNx, uint32_t pNy, uint32_t pNz,
     uint32_t gNx, uint32_t gNy, uint32_t gNz)
 {
-    const uint32_t li = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lk = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t lj = blockIdx.y * blockDim.y + threadIdx.y;
-    const uint32_t lk = blockIdx.z * blockDim.z + threadIdx.z;
+    const uint32_t li = blockIdx.z * blockDim.z + threadIdx.z;
     if (li >= pNx || lj >= pNy || lk >= pNz) return;
 
-    const uint32_t gi = li + sx, gj = lj + sy, gk = lk + sz;
+    const size_t gNjk  = (size_t)gNy * gNz;
+    const size_t gNijk = (size_t)gNx * gNjk;
+    const size_t pNjk  = (size_t)pNy * pNz;
+    const size_t pNijk = (size_t)pNx * pNjk;
 
+    size_t gidx = (size_t)(li + sx) * gNjk + (size_t)(lj + sy) * gNz + (lk + sz);
+    size_t pidx = (size_t)li * pNjk + (size_t)lj * pNz + lk;
+
+    #pragma unroll
     for (uint32_t n = 0; n < 3; ++n)
     {
-        size_t gidx = global_idx(n, gi, gj, gk, gNy, gNz, gNx);
-        size_t pidx = pml_idx  (n, li, lj, lk, pNy, pNz, pNx);
-
-        float f_help    = curr_flux[pidx];
-        curr_flux[pidx] = curr[gidx];
-        curr[gidx]      = f_help + __ldg(&iifn[pidx]) * curr_flux[pidx];
+        float f_help = curr_flux[pidx];
+        float c_new  = curr[gidx];
+        curr_flux[pidx] = c_new;
+        curr[gidx]      = f_help + __ldg(&iifn[pidx]) * c_new;
+        gidx += gNijk;
+        pidx += pNijk;
     }
 }
 
@@ -204,9 +223,18 @@ Engine_Ext_CUDA_PML::Engine_Ext_CUDA_PML(
     d_volt_flux.alloc(3, m_numX, m_numY, m_numZ);
     d_curr_flux.alloc(3, m_numX, m_numY, m_numZ);
 
-    // Pre-compute kernel launch dims for the PML region
-    m_block = dim3(8, 8, 8);
-    m_grid  = dim3((m_numX + 7) / 8, (m_numY + 7) / 8, (m_numZ + 7) / 8);
+    // Pre-compute coalesced kernel launch dims (x -> lk, y -> lj, z -> li).
+    if (m_numZ >= 32)
+        m_block = dim3(32, 4, 2);
+    else if (m_numZ >= 16)
+        m_block = dim3(16, 8, 2);
+    else if (m_numZ >= 8)
+        m_block = dim3(8, 16, 2);
+    else
+        m_block = dim3(8, 8, 4);
+    m_grid = dim3((m_numZ + m_block.x - 1) / m_block.x,
+                  (m_numY + m_block.y - 1) / m_block.y,
+                  (m_numX + m_block.z - 1) / m_block.z);
 }
 
 Engine_Ext_CUDA_PML::~Engine_Ext_CUDA_PML() = default;
