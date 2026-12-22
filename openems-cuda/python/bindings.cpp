@@ -113,8 +113,10 @@ PYBIND11_MODULE(pyopenems_cuda, m)
         .def(py::init<int>(), py::arg("gpu_id") = 0,
              "Create a single-simulation CUDA runner.")
         .def("setup", &openEMS_CUDA::setup, py::arg("xml_file"),
+             py::call_guard<py::gil_scoped_release>(),
              "Parse XML and build the CUDA engine.")
         .def("run",   &openEMS_CUDA::run,
+             py::call_guard<py::gil_scoped_release>(),
              "Run all timesteps synchronously (writes probe files).")
          .def("run_mem", [](openEMS_CUDA& self,
                              std::array<unsigned int, 3> start,
@@ -124,26 +126,34 @@ PYBIND11_MODULE(pyopenems_cuda, m)
             return self.run_mem(start.data(), stop.data(), port_dir, record_interval);
         }, py::arg("port_start"), py::arg("port_stop"), py::arg("port_dir"),
            py::arg("record_interval") = 1,
+           py::call_guard<py::gil_scoped_release>(),
            "In-memory run: no file I/O. Records one port V/I on GPU.")
         .def("run_mem_auto", &openEMS_CUDA::run_mem_auto,
              py::arg("port_nr"), py::arg("record_interval") = 1,
+             py::call_guard<py::gil_scoped_release>(),
              "Auto-detect port geometry and run in-memory (single port).")
         .def("prepare_mem_auto", &openEMS_CUDA::prepare_mem_auto,
              py::arg("port_nr"), py::arg("record_interval") = 1,
+             py::call_guard<py::gil_scoped_release>(),
              "CPU-only setup for one port.")
         .def("execute_async", &openEMS_CUDA::execute_async,
+             py::call_guard<py::gil_scoped_release>(),
              "Non-blocking launch of IterateTS_Async on the engine stream.")
         .def("finalize_mem", &openEMS_CUDA::finalize_mem,
+             py::call_guard<py::gil_scoped_release>(),
              "Sync stream, download V/I, detach monitor. Returns MemSimResult.")
 
         // Multi-port + NF2FF API
         .def("prepare_mem_multiport", &openEMS_CUDA::prepare_mem_multiport,
              py::arg("port_nrs"), py::arg("record_interval") = 1,
+             py::call_guard<py::gil_scoped_release>(),
              "Auto-detect multiple ports and create monitors for each.")
         .def("set_nf2ff_auto", &openEMS_CUDA::set_nf2ff_auto,
              py::arg("freq"), py::arg("theta_deg"), py::arg("phi_deg"),
+             py::call_guard<py::gil_scoped_release>(),
              "Auto-detect NF2FF box and attach to engine (no simulation run).")
         .def("finalize_mem_multiport", &openEMS_CUDA::finalize_mem_multiport,
+             py::call_guard<py::gil_scoped_release>(),
              "Sync stream, download multi-port V/I + NF2FF. Returns MultiPortMemResult.")
 
         // Legacy port accessors (single-port)
@@ -192,6 +202,7 @@ PYBIND11_MODULE(pyopenems_cuda, m)
              "Queue a simulation from an XML file.")
         .def("run", &PyBatchRunner::run,
              py::arg("max_concurrent") = 4,
+             py::call_guard<py::gil_scoped_release>(),
              "Launch all queued simulations and return field snapshots.");
 
     // ── MemBatchRunner (in-memory multi-port, PyTorch-style) ──────────────
@@ -242,6 +253,7 @@ PYBIND11_MODULE(pyopenems_cuda, m)
              "Enable NF2FF for all queued simulations.")
         .def("run", &PyMemBatchRunner::run,
              py::arg("max_concurrent") = 4,
+             py::call_guard<py::gil_scoped_release>(),
              "Run all queued simulations and return MultiPortMemResult list.")
         .def("clear", &PyMemBatchRunner::clear,
              "Remove all queued simulations.");
